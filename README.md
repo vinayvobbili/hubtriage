@@ -200,6 +200,10 @@ pip install -e '.[claude]'
 HUBTRIAGE_LLM=claude,agy,local hubtriage eval --judge env
 ```
 
+A finding can carry text an attacker wrote, so every agy call runs in an empty directory, sandboxed, with commands,
+files, the web and MCP denied for that call, whatever your own agy settings allow (they aren't changed).
+`python scripts/agy_isolation.py` checks this with a made-up code word.
+
 Live findings cannot. They carry real account ids, and a CloudTrail lookup can carry a person's
 name and address, so `pull` and `consume` refuse `claude` and `agy` and run on local or Bedrock.
 

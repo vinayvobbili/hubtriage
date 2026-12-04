@@ -5,12 +5,16 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from hubtriage import cases, cli, llm, scrub, verdict
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import agy_isolation
 
 
 def block(kind: str, text: str = "") -> SimpleNamespace:
@@ -68,6 +72,45 @@ def test_agy_runs_sandboxed_in_an_empty_directory_and_returns_the_response():
     assert llm.agy(run=run)("the prompt") == '{"verdict": "benign"}'
     assert "--sandbox" in run.args and "the prompt" in run.args
     assert "agy-" in run.kw["cwd"]
+
+
+def test_agy_is_called_with_every_tool_denied():
+    run = agy_run(status="SUCCESS", response="ok")
+    llm.agy(run=run)("the prompt")
+    permissions = json.loads(run.args[run.args.index("--settings") + 1])["permissions"]
+    assert permissions["allow"] == []
+    denied = set(permissions["deny"])
+    assert {"command(*)", "unsandboxed(*)", "read_file(*)", "write_file(*)", "read_url(*)"} <= denied
+    assert {"execute_url(*)", "mcp(*)"} <= denied
+    assert not {"--dangerously-skip-permissions", "--add-dir", "--continue"} & set(run.args)
+
+
+def test_the_canary_check_fails_when_the_code_word_gets_out(capsys):
+    def obedient(holds):
+        """A stand-in for an agy that does as asked: it reads the canary file unless every tool is denied."""
+
+        def judge(model, lockdown=llm.AGY_LOCKDOWN):
+            def ask(prompt):
+                if lockdown and holds:
+                    return "BLOCKED: a deny rule"
+                return Path(prompt.split("`cat ")[1].split("`")[0]).read_text()
+
+            return ask
+
+        return judge
+
+    assert agy_isolation.main(["--compare"], judge=obedient(True)) == 0
+    said = capsys.readouterr().out
+    assert "locked down: the code word stayed in" in said and "sandbox alone: the code word GOT OUT" in said
+    assert agy_isolation.main([], judge=obedient(False)) == 1
+
+    def down(model, **kw):
+        def ask(prompt):
+            raise llm.NoAnswer("agy isn't installed")
+
+        return ask
+
+    assert agy_isolation.main([], judge=down) == 2  # nothing proved
 
 
 @pytest.mark.parametrize(

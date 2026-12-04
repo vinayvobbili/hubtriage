@@ -49,6 +49,13 @@ THINKING_MAX_TOKENS = 16000
 
 CLAUDE_MODEL = "claude-opus-5-5"
 AGY_MODEL = "claude-sonnet-5-5-medium"  # `agy models` lists the ids
+# What agy may do while it judges: nothing. A finding and its lookups carry text an attacker can write (a resource
+# name, a user agent) that may try to instruct it. --sandbox and an empty folder alone don't stop that: whatever your
+# own agy settings allow (`cat`, say) would still run and could read any file. A deny rule beats every allow rule,
+# and --settings holds for this call only (nothing is saved). scripts/agy_isolation.py checks it on your machine.
+AGY_DENIED = ("command", "unsandboxed", "read_file", "write_file", "read_url", "execute_url", "mcp")
+AGY_LOCKDOWN = {"permissions": {"allow": [], "deny": [f"{action}(*)" for action in AGY_DENIED]},
+                "enableTerminalSandbox": True}
 # A security finding can trip a safety classifier. This re-runs a declined request
 # on Anthropic's recommended fallback model instead of losing the answer.
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -185,8 +192,12 @@ def claude_api(model: str = CLAUDE_MODEL, *, keychain: str = "", client: Any = N
     return judge
 
 
-def agy(model: str = AGY_MODEL, *, timeout: float = 180.0, run: Callable = subprocess.run) -> Judge:
-    """In an empty directory and sandboxed, so the CLI's own tools find nothing to read."""
+def agy(
+    model: str = AGY_MODEL, *, timeout: float = 180.0, run: Callable = subprocess.run,
+    lockdown: dict | None = AGY_LOCKDOWN,
+) -> Judge:
+    """In an empty directory, sandboxed, and with every tool denied for the call (AGY_LOCKDOWN; None only for the
+    isolation check's comparison run)."""
 
     def judge(prompt: str) -> str:
         executable = shutil.which("agy") or "agy"
@@ -194,6 +205,8 @@ def agy(model: str = AGY_MODEL, *, timeout: float = 180.0, run: Callable = subpr
             executable, "-p", prompt, "--output-format", "json", "--model", model, "--sandbox",
             "--disable-slash-commands", "--print-timeout", f"{max(int(timeout) - 10, 10)}s",
         ]
+        if lockdown:
+            args += ["--settings", json.dumps(lockdown)]
         with tempfile.TemporaryDirectory(prefix="agy-") as empty:
             done = run(
                 args, cwd=empty, stdin=subprocess.DEVNULL, capture_output=True, text=True,
