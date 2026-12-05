@@ -5,6 +5,7 @@
     hubtriage plan FINDING.json         the AWS questions a finding raises
     hubtriage records CASE_DIR          the records a case's model sees, with ids
     hubtriage triage CASE_DIR           one case, verdict and write-back request
+    hubtriage outgoing CASE_DIR         what HUBTRIAGE_CLAUDE_LIVE would send for it, scrubbed; no model
     hubtriage pull --out DIR            live: new findings, recorded as cases
     hubtriage paused                    graph engine: triages waiting for a person to approve a dismissal
     hubtriage resume THREAD approve|reject   graph engine: finish one
@@ -30,7 +31,7 @@ from pathlib import Path
 
 from witness.store import Store
 
-from . import cases, consumer, evidence, guardrails, hub, lab, live, llm, verdict
+from . import cases, consumer, evidence, guardrails, hub, lab, live, llm, prompt, verdict
 from .clients import Cassette, Recorder, needs_login
 from .findings import Finding
 from .triage import require_answer
@@ -145,6 +146,38 @@ def cmd_records(args) -> int:
             for name, value in record["fields"].items():
                 print(f"  {name} = {json.dumps(value)}")
         store.close()
+    return 0
+
+
+def cmd_outgoing(args) -> int:
+    """The prompt HUBTRIAGE_CLAUDE_LIVE would send for a case, scrubbed, without asking any model.
+
+    A live finding becomes a case with `pull --record-only`, which asks no model and writes nothing back.
+    """
+    from .scrub import ScrubLeft
+
+    case = cases.Case(Path(args.case).name, Path(args.case), {})
+    with tempfile.TemporaryDirectory() as tmp:
+        store = Store(Path(tmp) / "case.db")
+        try:
+            found = evidence.collect(store, Cassette(case.directory / "cassette"), case.finding)
+            text = prompt.build(store, case.finding, found)
+        finally:
+            store.close()
+    env = dict(os.environ)
+    if args.name:
+        env[llm.SCRUB_NAMES] = ",".join([env.get(llm.SCRUB_NAMES, ""), *args.name])
+    try:
+        redacted = llm.outgoing(text, env)
+    except ScrubLeft as e:
+        print(f"refused, nothing would be sent: {e}", file=sys.stderr)
+        return 1
+    print(redacted.text, end="")
+    if args.map:
+        # To stderr, so stdout stays exactly what would be sent.
+        for kind, mapping in sorted(redacted.scrubber.seen.items()):
+            for real, fake in mapping.items():
+                print(f"{kind:12} {fake}  <-  {real}", file=sys.stderr)
     return 0
 
 
@@ -482,6 +515,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--name", action="append", default=[],
                    help="a name to replace wherever it appears (a sign-in name, a person); repeatable")
     p.set_defaults(fn=cmd_scrub)
+
+    p = sub.add_parser("outgoing", help="the scrubbed prompt HUBTRIAGE_CLAUDE_LIVE would send for a case;"
+                       " asks no model")
+    p.add_argument("case", help="a case directory, e.g. one `pull --record-only` wrote")
+    p.add_argument("--name", action="append", default=[],
+                   help="one more word to scrub, as in HUBTRIAGE_SCRUB_NAMES; repeatable")
+    p.add_argument("--map", action="store_true", help="also list each placeholder and its real value, on stderr")
+    p.set_defaults(fn=cmd_outgoing)
 
     p = sub.add_parser("consume", help="live: triage findings from the SQS queue")
     p.add_argument("--queue-url", default=os.environ.get("HUBTRIAGE_QUEUE_URL"))

@@ -7,7 +7,8 @@ Four live backends and one recorded one:
 - `bedrock` - Amazon Bedrock's Converse API, through boto3. Credentials come
   from the same chain as every other AWS call, so the agent's role needs
   bedrock:InvokeModel on the one model it uses and nothing broader.
-- `claude_api` - Anthropic's API, billed per use. Public: made-up cases only.
+- `claude_api` - Anthropic's API, billed per use. Public: made-up cases only, or
+  live ones scrubbed when HUBTRIAGE_CLAUDE_LIVE is set (below).
 - `agy` - the Antigravity CLI on a subscription login. Public: made-up cases only.
 - `recorded` - a saved answer, which is what the demo and CI run on.
 
@@ -19,6 +20,14 @@ failure - only one that did not answer.
 A live finding carries real account ids, and its lookups can carry a person's
 name and address from CloudTrail, so it never goes to a public backend. `from_env`
 refuses those unless the caller says the data is made up.
+
+One exception, off unless HUBTRIAGE_CLAUDE_LIVE=1: the Claude API may triage a live
+finding, through `scrubbed`. The prompt goes through scrub.redact first - account,
+key and principal ids, addresses, resource ids, DNS names, emails, the names records
+mark as a person's, anything secret-shaped, each replaced by a placeholder of its own
+- and if anything identifying is left, nothing is sent: the judge raises Withheld and
+the finding goes to a person. The answer's placeholders are turned back into the real
+values before the gate reads it. agy stays refused for live findings either way.
 
 Answering is not the same as being trusted to dismiss. Each answer from `from_env`
 says whether its backend may close the loop on a finding: a benign verdict from one
@@ -39,6 +48,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from . import prompt as prompts
+from . import scrub
 from .verdict import JSON_SCHEMA
 
 Judge = Callable[[str], str]
@@ -61,6 +72,9 @@ AGY_LOCKDOWN = {"permissions": {"allow": [], "deny": [f"{action}(*)" for action 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 PUBLIC_BACKENDS = {"claude", "agy"}
+# The opt-in that lets the Claude API, and only it, see live findings, scrubbed.
+CLAUDE_LIVE = "HUBTRIAGE_CLAUDE_LIVE"
+SCRUB_NAMES = "HUBTRIAGE_SCRUB_NAMES"
 # Who may dismiss when HUBTRIAGE_MAY_DISMISS is unset. The public backends only ever see
 # made-up cases, where measuring their dismissals is the point.
 MAY_DISMISS = "claude,agy"
@@ -97,6 +111,39 @@ class NoAnswer(RuntimeError):
 
 class PublicBackendRefused(ValueError):
     pass
+
+
+class Withheld(RuntimeError):
+    """The prompt was not sent: scrubbing left something identifying in it. Not an outage, so the
+    finding is not retried: it goes to a person."""
+
+
+def scrubbed(judge: Judge, names: list[str] | tuple[str, ...] = ()) -> Judge:
+    """`judge` asked only with the prompt scrub.redact makes of it; its answer mapped back."""
+
+    def wrapped(text: str) -> str:
+        try:
+            redacted = scrub.redact(text, names, keep=prompts.PREAMBLE, records=prompts.records(text).values())
+        except scrub.ScrubLeft as e:
+            raise Withheld(f"not sent to {judge.__name__}: {e}; a person decides") from None
+        return redacted.restore(judge(redacted.text))
+
+    wrapped.__name__ = f"scrubbed({judge.__name__})"
+    return wrapped
+
+
+def outgoing(text: str, env: dict | None = None) -> scrub.Redacted:
+    """What `scrubbed` would send for this prompt under these settings, without sending it."""
+    env = os.environ if env is None else env
+    return scrub.redact(text, _scrub_names(env), keep=prompts.PREAMBLE, records=prompts.records(text).values())
+
+
+def _scrub_names(env) -> list[str]:
+    return [n.strip() for n in env.get(SCRUB_NAMES, "").split(",") if n.strip()]
+
+
+def claude_live(env) -> bool:
+    return env.get(CLAUDE_LIVE, "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def openai_compatible(base_url: str, model: str, *, timeout: float = 120.0, api_key: str = "") -> Judge:
@@ -238,14 +285,17 @@ def failover(*judges: Judge) -> Judge:
 
     def judge(prompt: str) -> str:
         errors = []
+        withheld = False
         for candidate in judges:
             try:
                 return candidate(prompt)
             # Connection refused, timeouts, HTTP errors, botocore errors: any of
             # them means this judge did not answer, so the next one is asked.
             except Exception as e:  # noqa: BLE001
+                withheld = withheld or isinstance(e, Withheld)
                 errors.append(f"{candidate.__name__}: {type(e).__name__}: {e}")
-        raise NoJudgeAnswered("; ".join(errors))
+        # A prompt that could not be scrubbed won't scrub on a retry either: a person looks.
+        raise (Withheld if withheld else NoJudgeAnswered)("; ".join(errors))
 
     judge.__name__ = "failover(" + ", ".join(j.__name__ for j in judges) + ")"
     return judge
@@ -260,8 +310,10 @@ def from_env(env: dict | None = None, *, allow_public: bool = False) -> Judge:
     HUBTRIAGE_LOCAL_TIMEOUT seconds to wait for one answer (default 120); raise it for a server
                           that queues requests from other programs, where waiting counts too
     HUBTRIAGE_BEDROCK_MODEL Bedrock model or inference-profile id
-    HUBTRIAGE_CLAUDE_MODEL  for the claude backend; made-up cases only
+    HUBTRIAGE_CLAUDE_MODEL  for the claude backend; made-up cases only, unless HUBTRIAGE_CLAUDE_LIVE
     HUBTRIAGE_CLAUDE_KEYCHAIN macOS Keychain item holding its API key
+    HUBTRIAGE_CLAUDE_LIVE   1 lets the claude backend triage live findings, scrubbed (off by default)
+    HUBTRIAGE_SCRUB_NAMES   more words to scrub from them: your company's name, domains, people
     HUBTRIAGE_AGY_MODEL     for the agy backend; made-up cases only
     HUBTRIAGE_MAY_DISMISS   backends whose benign verdicts stand (default "claude,agy"); a benign
                           from any other goes to a person
@@ -271,18 +323,20 @@ def from_env(env: dict | None = None, *, allow_public: bool = False) -> Judge:
     chain: list[Judge] = []
     for backend in [b.strip() for b in env.get("HUBTRIAGE_LLM", "local,bedrock").split(",") if b.strip()]:
         before = len(chain)
-        if backend in PUBLIC_BACKENDS and not allow_public:
+        live_claude = backend == "claude" and claude_live(env)
+        if backend in PUBLIC_BACKENDS and not allow_public and not live_claude:
             raise PublicBackendRefused(
                 f"{backend} is a public API, so it only runs on the made-up cases in fixtures/;"
                 " use local or bedrock here"
+                + (f", or set {CLAUDE_LIVE}=1 to send live findings to it scrubbed" if backend == "claude" else "")
             )
         if backend == "claude":
-            chain.append(
-                claude_api(
-                    env.get("HUBTRIAGE_CLAUDE_MODEL", CLAUDE_MODEL),
-                    keychain=env.get("HUBTRIAGE_CLAUDE_KEYCHAIN", ""),
-                )
+            judge = claude_api(
+                env.get("HUBTRIAGE_CLAUDE_MODEL", CLAUDE_MODEL),
+                keychain=env.get("HUBTRIAGE_CLAUDE_KEYCHAIN", ""),
             )
+            # Made-up cases go as they are; anything else only scrubbed.
+            chain.append(judge if allow_public else scrubbed(judge, _scrub_names(env)))
         elif backend == "agy":
             chain.append(agy(env.get("HUBTRIAGE_AGY_MODEL", AGY_MODEL)))
         elif backend == "local":

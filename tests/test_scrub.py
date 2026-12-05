@@ -9,10 +9,10 @@ from pathlib import Path
 import pytest
 from witness.store import Store
 
-from hubtriage import cases, cli, evidence
+from hubtriage import cases, cli, evidence, prompt
 from hubtriage.clients import Cassette
 from hubtriage.findings import Finding
-from hubtriage.scrub import ScrubLeft, Scrubber, leftovers, scrub_case
+from hubtriage.scrub import ScrubLeft, Scrubber, harvest, leftovers, redact, scrub_case
 
 FIXTURES = Path(cli.FIXTURES)
 # Stand-ins for real values, built here so no tracked file holds one of these shapes.
@@ -73,6 +73,90 @@ def test_a_public_dns_name_follows_its_address_and_a_mac_and_attachment_are_repl
 def test_leftovers_name_what_still_looks_real():
     found = leftovers(f"{REAL_ACCOUNT} 8.8.4.4 {REAL_SSO} sam@globex.com")
     assert set(found) == {REAL_ACCOUNT, "8.8.4.4", REAL_SSO, "sam@globex.com"}
+
+
+# ------------------------------------------------- what a live prompt needs on top (redact)
+
+
+def test_a_placeholder_never_stands_for_two_values():
+    # The first account placeholder is already in the text, and more addresses than one range holds.
+    text = f"111122223333 {REAL_ACCOUNT} " + " ".join(f"8.8.{n // 250}.{n % 250 + 1}" for n in range(300))
+    s = Scrubber(avoid=text, exact=True)
+    out = s.text(text)
+    words = out.split()
+    assert words[0] == "111122223333" and words[1] not in ("111122223333", REAL_ACCOUNT)
+    assert len(set(words[2:])) == 300 and not leftovers(out)
+    assert s.restore(out) == text
+
+
+def test_names_the_records_mark_are_found_and_roles_kept():
+    text = ("arn:aws:iam::111122223333:user/eng/dana.lee"
+            " arn:aws:sts::111122223333:assumed-role/backup-role/rob.vance arn:aws:s3:::globex-payroll")
+    records = [{
+        "Resources.0.Details.AwsIamAccessKey.PrincipalName": "ci-bot",
+        "Resources.0.Details.AwsIamAccessKey.PrincipalType": "IAMUser",
+        "Resources.1.Details.AwsIamAccessKey.PrincipalName": "deploy-role",
+        "Resources.1.Details.AwsIamAccessKey.PrincipalType": "AssumedRole",
+        "CloudTrailEvent.userIdentity.principalId": "AROAEXAMPLEID:sam.ortiz",
+        "CloudTrailEvent.userIdentity.sessionContext.sessionIssuer.userName": "backup-role",
+        "CloudTrailEvent.requestParameters.bucketName": "initech-logs",
+        "CloudTrailEvent.requestParameters.password": "hunter2-made-up",
+        "Tags.0.Key": "CreatedBy", "Tags.0.Value": "kim.park",
+        "Tags.1.Key": "Purpose", "Tags.1.Value": "nightly backup",
+        "Username": "root",
+        "CloudTrailEvent.userIdentity.arn": "arn:aws:sts::111122223333:assumed-role/web/i-0a1b2c3d4e5f60718",
+    }]
+    assert harvest(text, records) == {
+        "dana.lee": "person", "rob.vance": "person", "ci-bot": "person", "sam.ortiz": "person",
+        "kim.park": "person", "globex-payroll": "bucket", "initech-logs": "bucket", "hunter2-made-up": "secret",
+    }
+
+
+def test_secrets_and_the_names_aws_hosts_for_you_are_replaced():
+    secret_key = "wJalr" + "XUtnFEMI/K7MDENG/bPxRfiCY" + "1234567890"  # 40 characters, built here
+    jwt = "eyJhbGciOiJI" + ".eyJzdWIiOiIx" + ".SflKxwRJSMeK"
+    text = (f"key {secret_key} jwt {jwt} -----BEGIN RSA PRIVATE KEY-----\\nMIIEow\\n-----END RSA PRIVATE KEY-----"
+            " initech-alb-1234.us-east-1.elb.amazonaws.com initech.awsapps.com d111111abcdef8.cloudfront.net"
+            " iam.amazonaws.com sha1 3f786850e387550fdab836ed7e6dc881de23001b")
+    assert len(leftovers(text)) == 6
+    out = Scrubber().text(text)
+    assert out == ("key secret3 jwt secret2 secret1 host1.us-east-1.elb.amazonaws.com host2.awsapps.com"
+                   " host3.cloudfront.net iam.amazonaws.com sha1 3f786850e387550fdab836ed7e6dc881de23001b")
+    assert not leftovers(out)
+
+
+PREAMBLE = "Instructions that are the same for every finding.\n"
+LIVE = PREAMBLE + (
+    f'Finding in account {REAL_ACCOUNT}\n\n[a1#0000] kind=finding\n  UserName = "dana.lee"\n'
+    f'  Arn = "arn:aws:iam::{REAL_ACCOUNT}:user/dana.lee"\n  Ip = "8.8.4.4"\n'
+    '  Host = "ec2-8-8-4-4.compute-1.amazonaws.com"\n  Mac = "0A:FF:E8:B7:07:EB"\n'
+)
+
+
+def live(names=(), text=LIVE):
+    return redact(text, names, keep=PREAMBLE, records=prompt.records(text).values())
+
+
+def test_a_live_prompt_goes_out_scrubbed_and_its_answer_comes_back_real():
+    sent = live(["Initech"])
+    for real in (REAL_ACCOUNT, "dana.lee", "8.8.4.4", "8-8-4-4", "0A:FF"):
+        assert real not in sent.text
+    assert sent.text.startswith(PREAMBLE) and 'UserName = "person1"' in sent.text
+    answer = json.dumps({"claims": [{"value": "person1", "text": "person1 from 203.0.113.1 in 111122223333"}]})
+    assert json.loads(sent.restore(answer))["claims"][0] == {
+        "value": "dana.lee", "text": f"dana.lee from 8.8.4.4 in {REAL_ACCOUNT}"}
+    assert sent.scrubber.restore(sent.text) == LIVE
+
+
+def test_a_live_prompt_with_anything_left_is_not_sent(monkeypatch):
+    # A word to scrub that is also in the instructions stays there: refused, not half-scrubbed.
+    with pytest.raises(ScrubLeft, match="1 replaced value"):
+        live(["Instructions"])
+    monkeypatch.setattr(Scrubber, "text", lambda self, text: text)  # a scrub that misses everything
+    with pytest.raises(ScrubLeft, match="identifier-shaped"):
+        live()
+    with pytest.raises(ScrubLeft, match="1 replaced value"):
+        live(["Dana Lee"], PREAMBLE + "signed in as Dana Lee\n")
 
 
 def as_if_real(case: Path, tmp_path: Path) -> Path:

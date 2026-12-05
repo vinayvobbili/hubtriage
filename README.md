@@ -204,10 +204,28 @@ A finding can carry text an attacker wrote, so every agy call runs in an empty d
 files, the web and MCP denied for that call, whatever your own agy settings allow (they aren't changed).
 `python scripts/agy_isolation.py` checks this with a made-up code word.
 
-Live findings cannot. They carry real account ids, and a CloudTrail lookup can carry a person's
-name and address, so `pull` and `consume` refuse `claude` and `agy` and run on local or Bedrock.
+Live findings cannot, by default. They carry real account ids, and a CloudTrail lookup can carry a person's
+name and address, so `pull` and `consume` refuse `claude` and `agy` and run on local or Bedrock. Bedrock is
+the in-account way to Claude: the request is made by your own account, under its IAM policy and logged
+in its CloudTrail, and AWS neither stores the prompt nor shares it with the model's maker.
 
-Neither of those may dismiss a finding yet. A benign verdict from a backend not named in
+`HUBTRIAGE_CLAUDE_LIVE=1` is an opt-in for when Bedrock isn't available (a new account waiting on
+verification, say): `claude`, and only `claude`, may then triage live findings, scrubbed. Before anything
+is sent, account, access key and principal ids, addresses, resource ids, the names AWS hosts for you,
+MACs, emails, anything secret-shaped and the names a record marks as a person's (an IAM user, a session,
+an owner tag, a bucket) become placeholders, each standing for one value, so the model can still tell
+two addresses apart. `HUBTRIAGE_SCRUB_NAMES` adds words no record marks: your company's name, its
+domains. If anything of those shapes, or any value replaced, is still in the text, nothing is sent and
+the finding goes to a person. The answer's placeholders are mapped back before the gate checks it, so
+claims are checked against the real records and the note names the real resources.
+`hubtriage outgoing <case>` prints exactly what would be sent for a case (`pull --record-only` makes one
+from a live finding), asking no model; `--map` lists each placeholder's real value.
+
+What the opt-in gives up: the scrubbed findings leave your account for Anthropic's API, under its terms
+rather than your AWS agreement, and a name nothing marks (a `Name` tag, a user agent, an attacker's
+domain) goes as it is. Read `outgoing` for your own findings before turning it on.
+
+Local and Bedrock may not dismiss a finding yet. A benign verdict from a backend not named in
 `HUBTRIAGE_MAY_DISMISS` (default `claude,agy`, which only ever see made-up cases) goes to a person,
 like any other `needs_human`. Qwen 9B, the local model when those runs were made, dismissed a
 backup role rewriting its bucket's policy in every run, citing the right records and drawing the
@@ -217,7 +235,9 @@ dismiss. Its first run on the made-up cases agreed with 9 of 19 synthetic labels
 labels and 7 of 7 recorded ones, and it still answered benign for backup-role-opens-bucket-policy.
 It over-called `true_positive` on cases labeled benign or needs_human, and the gate refused none of
 its claims; these are labels on small hand-made sets, not an accuracy number. A backend is added once a
-model it serves passes a held-out set written after the last change, with no false benign. A shared local server queues requests from
+model it serves passes a held-out set written after the last change, with no false benign. With
+`HUBTRIAGE_CLAUDE_LIVE=1` and the default list, a Claude benign on a live finding stands: set
+`HUBTRIAGE_MAY_DISMISS=` (empty) to send those to a person too. A shared local server queues requests from
 other programs, so `HUBTRIAGE_LOCAL_TIMEOUT` (seconds, default 120) counts the wait too.
 
 ## Graph engine
@@ -237,7 +257,8 @@ hubtriage resume <thread> approve                # or reject
 A benign verdict that survives the gate stops at `interrupt()` and is not written. Its state is kept in
 SQLite (`runs/graph.db`, or `HUBTRIAGE_GRAPH_DB` / `--graph-db`), so `resume` can finish it from another
 process. The model is the same judge chain as the pipeline (`HUBTRIAGE_LLM`, default local then Bedrock),
-so live findings are refused by the public backends here too.
+so live findings are refused by the public backends here too, and with `HUBTRIAGE_CLAUDE_LIVE=1` go to
+Claude scrubbed the same way.
 
 | Case | Route | Written back |
 |---|---|---|

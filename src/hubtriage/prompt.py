@@ -8,6 +8,8 @@ compare against - so a correct citation is a copy, not a reconstruction.
 from __future__ import annotations
 
 import json
+import re
+from typing import Any
 
 from witness.store import Store
 
@@ -44,8 +46,15 @@ Rules:
 """
 
 
+# The part that is the same for every finding, and has nothing in it to scrub.
+PREAMBLE = INSTRUCTIONS + json.dumps(SCHEMA, indent=2) + "\n"
+
+_RECORD = re.compile(r"^\[(\S+)\] kind=\S+$")
+_FIELD = re.compile(r"^  (\S+) = (.*)$")
+
+
 def build(store: Store, finding: Finding, evidence: Evidence) -> str:
-    sections = [INSTRUCTIONS + json.dumps(SCHEMA, indent=2), ""]
+    sections = [PREAMBLE]
     sections.append(f"Finding: {finding.title} ({finding.severity}) in account {finding.account_id}")
     sections.append("")
     sections.append("Records:")
@@ -59,3 +68,22 @@ def build(store: Store, finding: Finding, evidence: Evidence) -> str:
         for c in unanswered:
             sections.append(f"  {c.lookup.label}: {c.error}")
     return "\n".join(sections) + "\n"
+
+
+def records(text: str) -> dict[str, dict[str, Any]]:
+    """The records in a prompt `build` wrote, by id: what the model is shown, read back."""
+    found: dict[str, dict[str, Any]] = {}
+    current: dict[str, Any] | None = None
+    for line in text.splitlines():
+        if m := _RECORD.match(line):
+            current = found.setdefault(m.group(1), {})
+        elif current is not None and (m := _FIELD.match(line)):
+            try:
+                current[m.group(1)] = json.loads(m.group(2))
+            except ValueError:
+                current = None  # past the records: the failed lookups use the same indent
+        elif not line.strip() or current is None:
+            continue
+        else:
+            current = None
+    return found

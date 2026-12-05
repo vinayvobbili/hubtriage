@@ -40,7 +40,7 @@ from . import evidence as ev
 from . import hub, prompt, verdict
 from .clients import Client
 from .findings import Finding
-from .llm import Judge, may_dismiss
+from .llm import Judge, Withheld, may_dismiss
 from .triage import NoModelAnswered, Result
 from .writeback import build_update
 
@@ -65,6 +65,7 @@ class TriageState(TypedDict, total=False):
     answer: str
     may_dismiss: bool  # whether the backend that answered may close a finding
     judge_error: str
+    withheld: str  # why the prompt was not sent (llm.Withheld); the finding goes to a person
     decision: verdict.Decision
     gate: dict  # what the gate did: claims, admitted, refused, and the verdict it reached
     route: str
@@ -130,6 +131,8 @@ def build_graph(
             text = prompt.build(store, state["finding"], state["evidence"])
         try:
             answer = judge(text)
+        except Withheld as e:  # not an outage: decided as needs_human, and written back
+            return {"prompt": text, "answer": "", "withheld": str(e)}
         except Exception as e:  # noqa: BLE001 - kept as the reason; decide stops the run
             return {"prompt": text, "answer": "", "judge_error": f"no model answered: {e}"}
         # The answer's own mark is read here: a checkpoint stores it as a plain string.
@@ -139,6 +142,8 @@ def build_graph(
         finding = state["finding"]
         if state.get("judge_error"):
             decision = verdict.Decision(verdict.NEEDS_HUMAN, None, "", reason=state["judge_error"])
+        elif state.get("withheld"):
+            decision = verdict.Decision(verdict.NEEDS_HUMAN, None, "", reason=state["withheld"])
         else:
             with _store(state) as store:
                 decision = verdict.decide(
@@ -265,8 +270,8 @@ class GraphResult(Result):
 def result_of(state: dict) -> GraphResult:
     return GraphResult(
         state["finding"], state["evidence"], state["prompt"], state["answer"],
-        state["decision"], state["update"], route=state["route"], gate=state.get("gate", {}),
-        sent=state["written"]["sent"],
+        state["decision"], state["update"], withheld=bool(state.get("withheld")), route=state["route"],
+        gate=state.get("gate", {}), sent=state["written"]["sent"],
     )
 
 
