@@ -11,11 +11,11 @@ been answered. Anything that goes wrong leaves it on the queue.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import hub
-from .clients import is_unavailable
+from .clients import EnrichRoleUnavailable, is_unavailable, needs_login
 from .findings import Finding
 from .triage import NoModelAnswered, Result, require_answer
 
@@ -24,6 +24,9 @@ from .triage import NoModelAnswered, Result, require_answer
 # twice at once.
 VISIBILITY_SECONDS = 900
 WAIT_SECONDS = 20
+# With the enrich role never yet assumed, this many refused findings, or refusals from two
+# accounts, mean the caller is wrong, and going on would spend every message's receives.
+REFUSALS_BEFORE_STOP = 5
 
 
 class BadMessage(ValueError):
@@ -45,6 +48,22 @@ def findings_in(body: str) -> list[dict]:
 class Tally:
     messages: int = 0
     failed: int = 0
+    refused: int = 0  # findings whose account would not give the enrich role
+    refusing: set[str] = field(default_factory=set)  # those accounts
+
+
+def _refused(tally: Tally, e: EnrichRoleUnavailable, log: Callable[[str], None]) -> None:
+    """Count a finding that could not be enriched, or raise if the whole run should stop."""
+    cause = e.__cause__
+    if cause is not None and needs_login(cause):
+        raise cause
+    if cause is not None and is_unavailable(cause):  # no network, throttled: AWS refused nothing
+        raise e
+    tally.refused += 1
+    tally.refusing.add(e.account_id)
+    if not e.after_success and (len(tally.refusing) > 1 or tally.refused >= REFUSALS_BEFORE_STOP):
+        raise e
+    log(f"left on the queue: {e}")
 
 
 def drain(
@@ -62,6 +81,11 @@ def drain(
     is not about the message (see `is_unavailable`, or no model answering) stops the
     run: no network or an expired login should not use up every message's three
     receives.
+
+    An account that will not give the enrich role (the organization's management
+    account has none) fails only its own finding: the message stays on the queue for
+    SQS to retry and then dead-letter. If the role has not been assumed anywhere and
+    the refusals point at the caller instead (see `REFUSALS_BEFORE_STOP`), the run stops.
     """
     tally = Tally()
     while True:
@@ -77,14 +101,21 @@ def drain(
             return tally
         message = messages[0]
         tally.messages += 1
+        refused_before = tally.refused
         try:
             for raw in findings_in(message["Body"]):
-                handle(raw)
+                try:
+                    handle(raw)
+                except EnrichRoleUnavailable as e:
+                    _refused(tally, e, log)  # the event's other findings still run
         except Exception as e:  # noqa: BLE001 - whatever it was, SQS retries, then parks it
-            if is_unavailable(e) or isinstance(e, NoModelAnswered):
+            if is_unavailable(e) or needs_login(e) or isinstance(e, NoModelAnswered):
                 raise
             tally.failed += 1
             log(f"left on the queue: {type(e).__name__}: {e}")
+            continue
+        if tally.refused > refused_before:
+            tally.failed += 1
             continue
         if delete:
             sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=message["ReceiptHandle"])

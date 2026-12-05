@@ -375,11 +375,15 @@ def cmd_consume(args) -> int:
     live = AwsClient(enrich_role=args.enrich_role, session=session)
     answered: set[str] = set()
 
+    def record(current: dict):
+        with cases.untouched_if_unenriched(cases.case_dir(current, args.out)):
+            return cases.record(current, args.out, live, judge)
+
     def handle(raw: dict) -> None:
         result = consumer.triage_new(
             securityhub,
             raw,
-            lambda current: cases.record(current, args.out, live, judge),
+            record,
             write_back=args.write_back,
             product=args.product,
             answered=answered,
@@ -390,8 +394,15 @@ def cmd_consume(args) -> int:
             print()
 
     sqs = session.client("sqs", region_name=args.region)
-    tally = consumer.drain(sqs, args.queue_url, handle, delete=args.write_back, follow=args.follow)
+    try:
+        tally = consumer.drain(sqs, args.queue_url, handle, delete=args.write_back, follow=args.follow)
+    except EnrichRoleUnavailable as e:
+        print(f"stopped, nothing deleted for this finding: {e}", file=sys.stderr)
+        return 1
     print(f"{tally.messages} message(s), {tally.failed} left on the queue")
+    if tally.refused and tally.failed == tally.messages:
+        print("nothing triaged: if these accounts should have the enrich role, check AWS_PROFILE:"
+              " only the agent's role may assume it.", file=sys.stderr)
     return 1 if tally.failed else 0
 
 

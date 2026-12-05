@@ -79,6 +79,12 @@ class EnrichRoleUnavailable(RuntimeError):
     tell the model a lookup was denied - with the caller's own name in the message.
     """
 
+    def __init__(self, message: str, *, account_id: str = "", after_success: bool = False):
+        super().__init__(message)
+        self.account_id = account_id
+        # The role was assumed somewhere earlier, so the caller is the right one.
+        self.after_success = after_success
+
 
 def is_unavailable(error: Exception) -> bool:
     """True when a failed call says nothing about the account: no network, no session, throttled.
@@ -232,7 +238,9 @@ class AwsClient:
             except Exception as e:  # noqa: BLE001 - whatever stopped it, no lookup was asked
                 raise EnrichRoleUnavailable(
                     f"could not assume {self.enrich_role} in {account_id}: run as the agent's role"
-                    f" (AWS_PROFILE for hubtriage-agent): {type(e).__name__}"
+                    f" (AWS_PROFILE for hubtriage-agent): {type(e).__name__}",
+                    account_id=account_id,
+                    after_success=bool(self._sessions),
                 ) from e
             session = boto3.Session(
                 aws_access_key_id=creds["AccessKeyId"],

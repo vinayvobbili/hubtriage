@@ -310,6 +310,42 @@ def test_pull_skips_an_account_without_an_enrich_role_and_records_the_rest(monke
     assert "nothing pulled" in capsys.readouterr().err
 
 
+def test_consume_leaves_a_refused_finding_on_the_queue_and_stops_for_a_wrong_caller(monkeypatch, tmp_path, capsys):
+    boto3 = pytest.importorskip("boto3")
+    doc = raw_finding()
+    no_role = {**doc, "Id": "finding/aaaa", "AwsAccountId": "444455556666"}
+    fine = {**doc, "Id": "finding/cccc"}
+    securityhub = FakeHub(no_role, fine)
+    queue = {}
+    real_record = cases.record
+
+    def record(current, out, live, judge):
+        account = current["AwsAccountId"]
+        if account != doc["AwsAccountId"] or queue.get("wrong_caller"):
+            cases.case_dir(current, out).mkdir(parents=True, exist_ok=True)  # half written
+            raise clients.EnrichRoleUnavailable(f"could not assume in {account}", account_id=account)
+        return real_record(current, out, Cassette(CASE / "cassette"), llm.recorded(CASE / "model_output.json"))
+
+    monkeypatch.setattr(boto3.Session, "client",
+                        lambda self, name, **kw: queue["sqs"] if name == "sqs" else securityhub)
+    monkeypatch.setattr(clients, "AwsClient", lambda **kw: None)
+    monkeypatch.setattr(llm, "from_env", lambda: None)
+    monkeypatch.setattr(cases, "record", record)
+    consume_all = ["consume", "--queue-url", "q", "--out", str(tmp_path), "--write-back"]
+
+    queue["sqs"] = sqs = FakeSqs(event(no_role), event(fine))
+    assert cli.main(consume_all) == 1
+    assert sqs.deleted == ["r1"] and len(securityhub.updates) == 1
+    assert [p.name for p in tmp_path.iterdir()] == ["cccc"]
+    assert capsys.readouterr().out.count("left on the queue: could not assume") == 1
+
+    securityhub.findings["finding/cccc"]["Workflow"] = {"Status": "NEW"}
+    queue.update(wrong_caller=True, sqs=FakeSqs(event(no_role), event(fine), event(fine)))
+    assert cli.main(consume_all) == 1
+    assert queue["sqs"].deleted == [] and len(queue["sqs"].visible) == 1  # stopped at two accounts
+    assert "stopped, nothing deleted" in capsys.readouterr().err
+
+
 def test_pull_writes_nothing_back_when_no_model_answered(monkeypatch, tmp_path):
     boto3 = pytest.importorskip("boto3")
     doc = raw_finding()
