@@ -32,7 +32,7 @@ from pathlib import Path
 from witness.store import Store
 
 from . import cases, consumer, evidence, guardrails, hub, lab, live, llm, prompt, verdict
-from .clients import Cassette, Recorder, needs_login
+from .clients import Cassette, EnrichRoleUnavailable, Recorder, needs_login
 from .findings import Finding
 from .triage import require_answer
 
@@ -249,41 +249,64 @@ def cmd_pull(args) -> int:
     securityhub = session.client("securityhub", region_name=args.region)
     judge = None if args.record_only else llm.from_env()
     live = AwsClient(enrich_role=args.enrich_role, session=session)
+    seen = skipped = 0
     for count, raw in enumerate(hub.new_findings(securityhub, args.product, args.resource_id), start=1):
         if count > args.limit:
             break
-        if args.record_only:
-            directory, collected = cases.record_evidence(raw, args.out, live)
-            print(f"{directory}  {Finding.from_asff(raw).title}")
-            for c in collected:
-                print(f"  {c.lookup.service}:{c.lookup.operation}  {c.error or f'{len(c.record_ids)} {c.kind}'}")
-            continue
-        if args.engine == "graph":
-            finding = Finding.from_asff(raw)
-            directory = _graph_case_dir(raw, finding, args.out)
-            print(finding.title)
-            result = _graph_triage(args, finding, Recorder(live, directory / "cassette"), judge,
-                                   store_path=directory / "case.db", mode="live",
-                                   send=args.write_back, region=args.region)
-            if result is not None:
-                _print_decision(result)
-                if result.sent:
-                    print("  written back to Security Hub")
-            print()
-            continue
-        result = require_answer(cases.record(raw, args.out, live, judge))
-        print(result.finding.title)
-        _print_decision(result)
-        if args.write_back:
-            hub.write_back(securityhub, result.update)
-            print("  written back to Security Hub")
+        seen += 1
+        try:
+            with cases.untouched_if_unenriched(cases.case_dir(raw, args.out)):
+                _pull_one(args, raw, securityhub, live, judge)
+        except EnrichRoleUnavailable as e:
+            # An expired login can first show up here; main says how to sign in again.
+            if e.__cause__ is not None and needs_login(e.__cause__):
+                raise e.__cause__
+            # One account may have no enrich role (the organization's management account has
+            # none), so the others still run. The exit status says something was left out.
+            skipped += 1
+            print(f"skipped, not recorded: {Finding.from_asff(raw).title}: {e}", file=sys.stderr)
+    if not skipped:
+        return 0
+    if skipped == seen:
+        print(f"nothing pulled: the enrich role could not be assumed for any of {seen} finding(s)."
+              " Check AWS_PROFILE: only the agent's role may assume it.", file=sys.stderr)
+    else:
+        print(f"{skipped} of {seen} finding(s) skipped: enrich role unavailable", file=sys.stderr)
+    return 1
+
+
+def _pull_one(args, raw: dict, securityhub, live_client, judge) -> None:
+    if args.record_only:
+        directory, collected = cases.record_evidence(raw, args.out, live_client)
+        print(f"{directory}  {Finding.from_asff(raw).title}")
+        for c in collected:
+            print(f"  {c.lookup.service}:{c.lookup.operation}  {c.error or f'{len(c.record_ids)} {c.kind}'}")
+        return
+    if args.engine == "graph":
+        finding = Finding.from_asff(raw)
+        directory = _graph_case_dir(raw, args.out)
+        print(finding.title)
+        result = _graph_triage(args, finding, Recorder(live_client, directory / "cassette"), judge,
+                               store_path=directory / "case.db", mode="live",
+                               send=args.write_back, region=args.region)
+        if result is not None:
+            _print_decision(result)
+            if result.sent:
+                print("  written back to Security Hub")
         print()
-    return 0
+        return
+    result = require_answer(cases.record(raw, args.out, live_client, judge))
+    print(result.finding.title)
+    _print_decision(result)
+    if args.write_back:
+        hub.write_back(securityhub, result.update)
+        print("  written back to Security Hub")
+    print()
 
 
-def _graph_case_dir(raw: dict, finding: Finding, out: str | Path) -> Path:
+def _graph_case_dir(raw: dict, out: str | Path) -> Path:
     """A fresh case directory, as cases.record leaves one; the graph writes the rest."""
-    directory = Path(out) / finding.id.rsplit("/", 1)[-1][:32]
+    directory = cases.case_dir(raw, out)
     directory.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(directory / "cassette", ignore_errors=True)
     for leftover in directory.glob("case.db*"):

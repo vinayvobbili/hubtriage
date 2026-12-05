@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from hubtriage import cases, cli, consumer, hub, llm
+from hubtriage import cases, cli, clients, consumer, hub, llm
 from hubtriage.clients import Cassette
 from hubtriage.triage import NoModelAnswered
 
@@ -271,6 +271,43 @@ def test_pull_passes_the_resource_id_and_asks_no_model_when_recording(monkeypatc
     monkeypatch.setattr(cases, "record_evidence", lambda raw, out, live: (Path(out) / "x", []))
     assert cli.main(["pull", "--record-only", "--resource-id", "i-0123456789abcdef0", "--out", str(tmp_path)]) == 0
     assert seen == {"r": "i-0123456789abcdef0"}
+
+
+def test_pull_skips_an_account_without_an_enrich_role_and_records_the_rest(monkeypatch, tmp_path, capsys):
+    boto3 = pytest.importorskip("boto3")
+    doc = raw_finding()
+    no_role = "444455556666"
+    first, second = ({**doc, "Id": f"finding/{name}", "AwsAccountId": no_role} for name in ("aaaa", "bbbb"))
+    fine = {**doc, "Id": "finding/cccc"}
+
+    class OneAccountRefused:
+        def __init__(self, **kwargs):
+            pass
+
+        def call(self, service, operation, params, *, account_id, region):
+            if account_id == no_role:
+                raise clients.EnrichRoleUnavailable(f"could not assume hubtriage-enrich in {account_id}")
+            return {"Events": []} if service == "cloudtrail" else {"Reservations": []}
+
+    found = [first, second, fine]
+    monkeypatch.setattr(boto3.Session, "client", lambda self, *a, **kw: FakeHub(doc))
+    monkeypatch.setattr(hub, "new_findings", lambda client, product, resource_id=None: found)
+    monkeypatch.setattr(clients, "AwsClient", OneAccountRefused)
+    earlier = tmp_path / "bbbb" / "cassette" / "index.json"
+    earlier.parent.mkdir(parents=True)
+    earlier.write_text("[]")
+    pull = ["pull", "--record-only", "--out", str(tmp_path)]
+
+    assert cli.main(pull) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["bbbb", "cccc"]  # no half-written case
+    assert [p.name for p in (tmp_path / "bbbb").rglob("*")] == ["cassette", "index.json"]
+    assert (tmp_path / "cccc" / "cassette" / "index.json").exists()
+    err = capsys.readouterr().err
+    assert err.count(f"could not assume hubtriage-enrich in {no_role}") == 2 and "2 of 3" in err
+
+    found.remove(fine)  # the wrong profile: no account lets us in
+    assert cli.main(pull) == 1
+    assert "nothing pulled" in capsys.readouterr().err
 
 
 def test_pull_writes_nothing_back_when_no_model_answered(monkeypatch, tmp_path):

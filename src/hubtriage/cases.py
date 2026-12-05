@@ -28,13 +28,15 @@ from __future__ import annotations
 import json
 import shutil
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Iterator
 
 from witness.store import Store
 
 from . import evidence
-from .clients import Cassette, Client, Recorder
+from .clients import Cassette, Client, EnrichRoleUnavailable, Recorder
 from .findings import Finding
 from .llm import Judge, recorded
 from .triage import Result, triage
@@ -107,6 +109,32 @@ def run(case: Case, judge: Judge | None = None, store_dir: str | Path | None = N
     return Outcome(case, result)
 
 
+def case_dir(raw: dict, out: str | Path) -> Path:
+    """Where a live finding's case goes."""
+    return Path(out) / Finding.from_asff(raw).id.rsplit("/", 1)[-1][:32]
+
+
+@contextmanager
+def untouched_if_unenriched(directory: Path) -> Iterator[None]:
+    """Leave `directory` as it was if the enrichment role cannot be assumed while recording into it.
+
+    No lookup was asked, so what is half written is not a case, and an earlier recording of the
+    same finding must not be lost to it.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        backup = Path(tmp) / "case"
+        existed = directory.exists()
+        if existed:
+            shutil.copytree(directory, backup)
+        try:
+            yield
+        except EnrichRoleUnavailable:
+            shutil.rmtree(directory, ignore_errors=True)
+            if existed:
+                shutil.copytree(backup, directory)
+            raise
+
+
 def record(raw: dict, out: str | Path, live: Client, judge: Judge) -> Result:
     """Triage a live finding and keep it as a case directory, ready to be labeled.
 
@@ -114,7 +142,7 @@ def record(raw: dict, out: str | Path, live: Client, judge: Judge) -> Result:
     failed, and evidence from a run that failed halfway is not evidence for this one.
     """
     finding = Finding.from_asff(raw)
-    directory = Path(out) / finding.id.rsplit("/", 1)[-1][:32]
+    directory = case_dir(raw, out)
     directory.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(directory / "cassette", ignore_errors=True)
     for leftover in directory.glob("case.db*"):
@@ -136,7 +164,7 @@ def record_evidence(raw: dict, out: str | Path, live: Client) -> tuple[Path, lis
     into a case any model may see. Nothing is written back, so the finding stays NEW.
     """
     finding = Finding.from_asff(raw)
-    directory = Path(out) / finding.id.rsplit("/", 1)[-1][:32]
+    directory = case_dir(raw, out)
     directory.mkdir(parents=True, exist_ok=True)
     shutil.rmtree(directory / "cassette", ignore_errors=True)
     (directory / "finding.json").write_text(json.dumps(raw, indent=2, default=str) + "\n")
