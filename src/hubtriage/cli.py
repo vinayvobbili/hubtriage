@@ -16,6 +16,7 @@
     hubtriage sample [--wait SECONDS]   live: generate GuardDuty samples, wait for the queue
     hubtriage test-alert                live: send one test email through the alarm
     hubtriage answers DIR               what each saved model answer said (eval --answers)
+    hubtriage models [--match TEXT]     live: which Bedrock models this account can call
 """
 
 from __future__ import annotations
@@ -31,7 +32,7 @@ from pathlib import Path
 
 from witness.store import Store
 
-from . import cases, consumer, evidence, guardrails, hub, lab, live, llm, prompt, verdict
+from . import cases, consumer, evidence, guardrails, hub, lab, live, llm, models, prompt, verdict
 from .clients import Cassette, EnrichRoleUnavailable, Recorder, needs_login
 from .findings import Finding
 from .triage import require_answer
@@ -465,6 +466,31 @@ def cmd_test_alert(args) -> int:
     return 0
 
 
+def cmd_models(args) -> int:
+    import boto3
+    from botocore.exceptions import ClientError
+
+    session = boto3.Session()
+    try:
+        ids = models.callable_candidates(session.client("bedrock", region_name=args.region), args.match)
+    except ClientError as e:
+        print(f"could not list models in {args.region}: {e}", file=sys.stderr)
+        return 1
+    if not ids:
+        print(f"no active on-demand text model in {args.region} matches", file=sys.stderr)
+        return 1
+    runtime = session.client("bedrock-runtime", region_name=args.region)
+    width = max(map(len, ids))
+    answered = 0
+    for model_id in ids:
+        found = models.probe(runtime, model_id)
+        answered += found.result == models.OK
+        # Flushed: a slow or throttled model should not hide the ones already asked.
+        print(f"{model_id:{width}}  {found.result}", flush=True)
+    print(f"{answered} of {len(ids)} callable in {args.region}")
+    return 0 if answered else 1
+
+
 def cmd_answers(args) -> int:
     for path in sorted(Path(args.directory).glob("*.json")):
         print(path.stem)
@@ -599,6 +625,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("test-alert", help="live: send one test email through the alarm")
     p.add_argument("--region", default=region)
     p.set_defaults(fn=cmd_test_alert)
+
+    p = sub.add_parser("models", help="live: which Bedrock models this account can call (each gets a"
+                       " tiny fixed prompt)")
+    p.add_argument("--region", default="us-east-1")
+    p.add_argument("--match", action="append", default=[],
+                   help="only ids containing this, e.g. nova; repeatable")
+    p.set_defaults(fn=cmd_models)
 
     p = sub.add_parser("answers", help="what each saved model answer said")
     p.add_argument("directory")

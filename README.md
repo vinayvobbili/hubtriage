@@ -192,6 +192,14 @@ export HUBTRIAGE_BEDROCK_MODEL=<model or inference profile id>
 hubtriage eval --judge env
 ```
 
+Which Bedrock models can your account actually call? Being listed isn't enough: a new account can be refused
+some, and an SCP that allows one region denies cross-region inference profiles. `models` asks each active
+on-demand text model a tiny fixed prompt (a few billed tokens apiece) and prints OK or why not:
+
+```bash
+AWS_PROFILE=<profile> hubtriage models --region us-east-1 --match nova    # --match is optional, repeatable
+```
+
 The made-up cases in `fixtures/` can also go to public APIs, which is the quickest way to an
 accuracy number:
 
