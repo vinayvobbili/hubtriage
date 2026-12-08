@@ -50,6 +50,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -201,7 +202,7 @@ def triage_handle(
     securityhub = session.client("securityhub", region_name=config["region"])
     judge = llm.from_env(env, session=session)
     live = AwsClient(enrich_role=config["enrich_role"], session=session)
-    answered: set[str] = set()
+    answered: dict[str, datetime] = {}
     kept: dict[str, str] = {}
 
     def record(current: dict) -> Result:

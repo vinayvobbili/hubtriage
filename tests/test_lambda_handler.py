@@ -6,7 +6,7 @@ import pytest
 from test_archive import FakeS3
 from test_consumer import CASE, FakeHub, event, no_model, raw_finding
 
-from hubtriage import archive, clients, lambda_handler, llm
+from hubtriage import archive, clients, hub, lambda_handler, llm
 from hubtriage.clients import Cassette
 from hubtriage.triage import NoModelAnswered
 
@@ -191,6 +191,28 @@ def test_a_model_outage_writes_nothing_and_fails_the_invocation(replayed, tmp_pa
     with pytest.raises(NoModelAnswered):
         run(records(event(doc)), hosted(securityhub, tmp_path, []))
     assert securityhub.updates == [] and doc["Workflow"]["Status"] == "NEW"
+
+
+def test_a_reopened_finding_is_not_dropped_while_the_hub_still_reads_it_as_handled(
+    replayed, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(hub, "READ_WAIT_SECONDS", 0)
+    reopened = {**raw_finding(), "Workflow": {"Status": "NEW"}, "ProcessedAt": "2026-03-02T10:00:00.000Z"}
+    stale = {**reopened, "Workflow": {"Status": "NOTIFIED"}, "ProcessedAt": "2026-03-01T09:00:00.000Z"}
+    securityhub = FakeHub(stale)
+    handle = hosted(securityhub, tmp_path, [])
+
+    failed, _ = run(records(event(reopened)), handle)
+    assert failed == ["m0"] and securityhub.updates == []  # kept for a later receive
+
+    securityhub.findings[reopened["Id"]] = dict(reopened)  # the read has caught up
+    failed, _ = run(records(event(reopened)), handle)
+    assert failed == [] and len(securityhub.updates) == 1
+
+    # A duplicate delivery: the hub's handled copy is newer than the event, so it is deleted.
+    securityhub.findings[reopened["Id"]]["ProcessedAt"] = "2026-03-02T10:00:07.000Z"
+    failed, _ = run(records(event(reopened)), hosted(securityhub, tmp_path / "again", []))
+    assert failed == [] and len(securityhub.updates) == 1
 
 
 def test_a_second_delivery_in_one_batch_writes_once(replayed, tmp_path):

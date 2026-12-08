@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 from . import hub
@@ -152,14 +153,15 @@ def triage_new(
     *,
     write_back: bool = True,
     product: str | None = "GuardDuty",
-    answered: set[str] | None = None,
+    answered: dict[str, datetime] | None = None,
     log: Callable[[str], None] = print,
 ) -> Result | None:
     """Triage one finding from an event if it still needs it. None means nothing to do.
 
-    `answered` holds the findings this run has written back. The hub can go on
+    `answered` holds when this run wrote each finding back. The hub can go on
     returning a finding as NEW for a minute or more after that write, so its own
-    answer is not enough to catch a second delivery.
+    answer is not enough to catch a second delivery. An event from after the
+    write is not one: someone has set the finding back to NEW.
     """
     finding = Finding.from_asff(raw)
     # The event rule matches if any finding in the event does, so each is checked.
@@ -167,9 +169,11 @@ def triage_new(
         log(f"skipped, not {product}: {finding.title}")
         return None
     if answered is not None and finding.id in answered:
-        log(f"skipped, answered in this run: {finding.title}")
-        return None
-    current = hub.still_new(securityhub, finding.id, finding.product_arn)
+        sent = hub.processed_at(raw)
+        if sent is None or sent <= answered[finding.id]:
+            log(f"skipped, answered in this run: {finding.title}")
+            return None
+    current = hub.still_new(securityhub, finding.id, finding.product_arn, event=raw)
     if current is None:
         log(f"skipped, already handled: {finding.title}")
         return None
@@ -177,5 +181,5 @@ def triage_new(
     if write_back:
         hub.write_back(securityhub, result.update)
         if answered is not None:
-            answered.add(finding.id)
+            answered[finding.id] = datetime.now(timezone.utc)
     return result

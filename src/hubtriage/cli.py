@@ -29,6 +29,7 @@ import shutil
 import sys
 import tempfile
 import uuid
+from datetime import datetime
 from pathlib import Path
 
 from witness.store import Store
@@ -375,7 +376,7 @@ def cmd_consume(args) -> int:
     securityhub = session.client("securityhub", region_name=args.region)
     judge = llm.from_env()
     live = AwsClient(enrich_role=args.enrich_role, session=session)
-    answered: set[str] = set()
+    answered: dict[str, datetime] = {}
 
     def record(current: dict):
         with cases.untouched_if_unenriched(cases.case_dir(current, args.out)):

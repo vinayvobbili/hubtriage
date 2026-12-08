@@ -374,7 +374,7 @@ def test_a_second_delivery_is_caught_even_while_the_hub_still_says_new(tmp_path)
     doc = raw_finding()
     body = event(doc)
     sqs, securityhub = FakeSqs(body, body), StaleHub(doc)
-    tally = consume(sqs, securityhub, tmp_path, answered=set())
+    tally = consume(sqs, securityhub, tmp_path, answered={})
     assert (tally.messages, tally.failed) == (2, 0) and sqs.deleted == ["r0", "r1"]
     assert len(securityhub.updates) == 1
 
