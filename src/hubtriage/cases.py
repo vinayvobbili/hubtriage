@@ -35,7 +35,7 @@ from typing import Iterator
 
 from witness.store import Store
 
-from . import evidence
+from . import archive, evidence
 from .clients import Cassette, Client, EnrichRoleUnavailable, Recorder
 from .findings import Finding
 from .llm import Judge, recorded
@@ -111,7 +111,7 @@ def run(case: Case, judge: Judge | None = None, store_dir: str | Path | None = N
 
 def case_dir(raw: dict, out: str | Path) -> Path:
     """Where a live finding's case goes."""
-    return Path(out) / Finding.from_asff(raw).id.rsplit("/", 1)[-1][:32]
+    return Path(out) / archive.short_id(Finding.from_asff(raw).id)
 
 
 @contextmanager

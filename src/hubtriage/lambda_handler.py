@@ -26,11 +26,19 @@ included, and `hubtriage check-iam` proves its limits too.
 
 Records: a function's disk does not outlive the invocation. The case directory a
 local run keeps (cassette, ledger, prompt) is written to a temporary directory and
-dropped; each verdict is logged as one JSON line instead (see `verdict_record`).
+copied to the evidence bucket (archive.py) before the verdict is written back;
+each verdict is also logged as one JSON line (see `verdict_record`), with where
+its case went. That order means no note in Security Hub names a ledger that was
+not kept. If the copy fails, nothing is written back and the invocation raises
+(`archive.EvidenceNotSaved` stops the run): the finding stays NEW and its message
+goes back on the queue, to be triaged afresh, under its own keys, on a later
+receive or from the dead-letter queue. The copy is made with the function's own
+role, not the agent's: the agent can neither write nor read the bucket.
 
 Configured by terraform/10-security:
 
     HUBTRIAGE_AGENT_ROLE_ARN  the role every triage runs as
+    HUBTRIAGE_EVIDENCE_BUCKET where each triage's case directory is kept
     HUBTRIAGE_LLM             must be "bedrock": no public model API is called from here
     HUBTRIAGE_BEDROCK_MODEL   the model id; HUBTRIAGE_BEDROCK_TIMEOUT, seconds per reply
     HUBTRIAGE_ENRICH_ROLE     default hubtriage-enrich
@@ -42,10 +50,11 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import cases, consumer, llm
-from .triage import Result
+from . import archive, cases, consumer, llm
+from .triage import Result, require_answer
 
 # A message is not started with less than this left: a timeout would cost the whole
 # batch's report, and the answered messages in it would be triaged again.
@@ -61,12 +70,14 @@ def settings(env: Mapping[str, str]) -> dict:
     """The function's configuration, refused unless it can only reach Bedrock."""
     if env.get("HUBTRIAGE_LLM", "").strip() != "bedrock":
         raise Misconfigured("the function only calls Bedrock: set HUBTRIAGE_LLM=bedrock")
-    missing = [k for k in ("HUBTRIAGE_AGENT_ROLE_ARN", "HUBTRIAGE_BEDROCK_MODEL") if not env.get(k)]
+    required = ("HUBTRIAGE_AGENT_ROLE_ARN", "HUBTRIAGE_BEDROCK_MODEL", "HUBTRIAGE_EVIDENCE_BUCKET")
+    missing = [k for k in required if not env.get(k)]
     if missing:
         raise Misconfigured(f"not set: {', '.join(missing)}")
     return {
         "role_arn": env["HUBTRIAGE_AGENT_ROLE_ARN"],
         "model": env["HUBTRIAGE_BEDROCK_MODEL"],
+        "evidence_bucket": env["HUBTRIAGE_EVIDENCE_BUCKET"],
         "enrich_role": env.get("HUBTRIAGE_ENRICH_ROLE") or "hubtriage-enrich",
         "product": env.get("HUBTRIAGE_PRODUCT") or "GuardDuty",
         "region": env.get("AWS_REGION") or "us-east-1",
@@ -93,8 +104,9 @@ def verdict_record(result: Result, model: str) -> dict:
     """What stays of a triage once the function's disk is gone, as one log line.
 
     The admitted and refused claims, the model's own answer and the note as written
-    back. Not the evidence: the AWS answers the claims were checked against, and the
-    ledger the note's hash points at, are not kept.
+    back. The evidence (the AWS answers the claims were checked against, and the
+    ledger the note's hash points at) is in the evidence bucket, where `keeper` puts
+    it, with this record as verdict.json.
     """
     d, f = result.decision, result.finding
     return {
@@ -157,20 +169,47 @@ def emit(record: dict) -> None:
     print(json.dumps(record, default=str), flush=True)
 
 
+Keep = Callable[[Path, Result], str]
+
+
+def keeper(s3: Any, bucket: str, model: str) -> Keep:
+    """Copy a finished case directory to the evidence bucket; returns where it went.
+
+    `s3` is the function's own client, not the agent's: only the function's role may
+    write there, and only new objects.
+    """
+
+    def keep(directory: Path, result: Result) -> str:
+        prefix = archive.run_prefix(result.finding.id)
+        archive.complete(directory, result.prompt, verdict_record(result, model))
+        archive.save(s3, bucket, directory, prefix)
+        return f"s3://{bucket}/{prefix}"
+
+    return keep
+
+
 def triage_handle(
-    session: Any, env: Mapping[str, str], config: dict, out: str, log: Callable[[dict], None]
+    session: Any, env: Mapping[str, str], config: dict, out: str, log: Callable[[dict], None], keep: Keep
 ) -> Callable[[dict], None]:
-    """The per-finding step of `hubtriage consume --write-back`, as the agent's session."""
+    """The per-finding step of `hubtriage consume --write-back`, as the agent's session.
+
+    The case is kept before `consumer.triage_new` writes the verdict back, and only
+    once a model has answered: a run that will be retried keeps nothing.
+    """
     from .clients import AwsClient
 
     securityhub = session.client("securityhub", region_name=config["region"])
     judge = llm.from_env(env, session=session)
     live = AwsClient(enrich_role=config["enrich_role"], session=session)
     answered: set[str] = set()
+    kept: dict[str, str] = {}
 
     def record(current: dict) -> Result:
-        with cases.untouched_if_unenriched(cases.case_dir(current, out)):
-            return cases.record(current, out, live, judge)
+        directory = cases.case_dir(current, out)
+        with cases.untouched_if_unenriched(directory):
+            result = require_answer(cases.record(current, out, live, judge))
+        kept[result.finding.id] = keep(directory, result)
+        return result
 
     def handle(raw: dict) -> None:
         result = consumer.triage_new(
@@ -178,7 +217,7 @@ def triage_handle(
             log=lambda text: log({"event": "skipped", "detail": text}),
         )
         if result is not None:
-            log(verdict_record(result, config["model"]))
+            log({**verdict_record(result, config["model"]), "evidence": kept.pop(result.finding.id, "")})
 
     return handle
 
@@ -191,6 +230,8 @@ def handler(event: dict, context: Any) -> dict:
         boto3.client("sts", region_name=config["region"]), config["role_arn"],
         f"lambda-{context.aws_request_id}",
     )
+    # The function's own credentials, not the agent's: see keeper.
+    keep = keeper(boto3.client("s3", region_name=config["region"]), config["evidence_bucket"], config["model"])
     with tempfile.TemporaryDirectory(prefix="hubtriage-") as out:
-        handle = triage_handle(session, os.environ, config, out, emit)
+        handle = triage_handle(session, os.environ, config, out, emit, keep)
         return process(event["Records"], handle, remaining_ms=context.get_remaining_time_in_millis, log=emit)

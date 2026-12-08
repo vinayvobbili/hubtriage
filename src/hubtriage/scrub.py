@@ -361,8 +361,8 @@ def scrub_case(source: str | Path, out: str | Path, names: list[str] | None = No
         raise ScrubLeft(f"still in the scrubbed case: {', '.join(left[:10])}")
     shutil.rmtree(out, ignore_errors=True)
     for relative, text in scrubbed.items():
-        if relative.name == "model_output.json":
-            continue  # an answer about the real records; the scrubbed case gets its own
+        if relative.name in ("model_output.json", "verdict.json"):
+            continue  # an answer (and, from the hosted agent, its verdict) about the real records
         (out / relative).parent.mkdir(parents=True, exist_ok=True)
         (out / relative).write_text(text, encoding="utf-8")
     return {kind: len(mapping) for kind, mapping in scrubber.seen.items()}

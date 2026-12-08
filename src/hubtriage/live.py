@@ -152,7 +152,25 @@ def status(session: Any, region: str) -> list[Line]:
     objects = client("s3").list_objects_v2(Bucket=f"hubtriage-trail-{account}", MaxKeys=1)
     delivered = objects.get("KeyCount", 0) > 0
     lines.append(Line("trail delivery", "delivering" if delivered else "nothing yet", delivered))
+    lines.append(evidence_line(client("s3"), evidence_bucket(account)))
     return lines
+
+
+def evidence_bucket(account: str) -> str:
+    """The hosted agent's evidence bucket, as terraform/10-security/evidence.tf names it."""
+    return f"hubtriage-evidence-{account}"
+
+
+def evidence_line(s3: Any, bucket: str) -> Line:
+    """Whether the hosted agent has kept a case yet. One key is enough to say so."""
+    try:
+        objects = s3.list_objects_v2(Bucket=bucket, Prefix="cases/", MaxKeys=1)
+    except Exception as e:  # noqa: BLE001 - only a missing bucket is an answer here
+        if getattr(e, "response", {}).get("Error", {}).get("Code") != "NoSuchBucket":
+            raise
+        return Line("evidence bucket", "not deployed; hosted verdicts keep no case")
+    kept = objects.get("KeyCount", 0) > 0
+    return Line("evidence bucket", "cases kept" if kept else "nothing kept yet")
 
 
 def generate_samples(guardduty: Any, types: list[str] | None = None) -> None:

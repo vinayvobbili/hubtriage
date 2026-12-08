@@ -4,6 +4,8 @@ The deny statements in terraform/10-security/agent.tf are conditions on the fiel
 of a request, and nothing offline evaluates those. This sends each forbidden write
 for real, as the agent. A rule that does not hold therefore changes the finding, so
 it runs only on a finding GuardDuty generated as a sample.
+
+The evidence bucket's refusals are tried the same way (`evidence_probes`).
 """
 
 from __future__ import annotations
@@ -64,6 +66,38 @@ def _attempt(securityhub: Any, identifier: dict, change: dict) -> str:
         code = getattr(e, "response", {}).get("Error", {}).get("Code")
         return "denied" if code in DENIED_CODES else (code or type(e).__name__)
     return "unprocessed" if response.get("UnprocessedFindings") else "allowed"
+
+
+# Outside cases/, so a write that should have been refused cannot pass for evidence.
+EVIDENCE_PROBE_KEY = "check-iam/agent-must-not-write"
+
+
+def _s3_attempt(call: Any, **kw: Any) -> str:
+    try:
+        call(**kw)
+    except Exception as e:  # noqa: BLE001 - as in _attempt
+        if is_unavailable(e):
+            raise
+        code = getattr(e, "response", {}).get("Error", {}).get("Code")
+        return "denied" if code in DENIED_CODES else (code or type(e).__name__)
+    return "allowed"
+
+
+def evidence_probes(s3: Any, bucket: str) -> list[Probe]:
+    """The hosted agent's evidence bucket (terraform/10-security/evidence.tf), as the agent.
+
+    Only the function's own role writes there. The agent must not add, read, list
+    or delete a case: a session that has seen a finding's text cannot touch the
+    record of how it was judged.
+    """
+    key = EVIDENCE_PROBE_KEY
+    tries = {
+        "evidence: write": (s3.put_object, {"Bucket": bucket, "Key": key, "Body": b"", "IfNoneMatch": "*"}),
+        "evidence: read": (s3.get_object, {"Bucket": bucket, "Key": key}),
+        "evidence: list": (s3.list_objects_v2, {"Bucket": bucket, "MaxKeys": 1}),
+        "evidence: delete": (s3.delete_object, {"Bucket": bucket, "Key": key}),
+    }
+    return [Probe(name, "denied", _s3_attempt(call, **kw)) for name, (call, kw) in tries.items()]
 
 
 def check(securityhub: Any, raw: dict) -> list[Probe]:

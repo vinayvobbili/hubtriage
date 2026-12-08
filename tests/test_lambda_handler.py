@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import pytest
+from test_archive import FakeS3
 from test_consumer import CASE, FakeHub, event, no_model, raw_finding
 
-from hubtriage import clients, lambda_handler, llm
+from hubtriage import archive, clients, lambda_handler, llm
 from hubtriage.clients import Cassette
 from hubtriage.triage import NoModelAnswered
 
@@ -13,6 +14,7 @@ ENV = {
     "HUBTRIAGE_LLM": "bedrock",
     "HUBTRIAGE_AGENT_ROLE_ARN": "arn:aws:iam::111122223333:role/hubtriage-agent",
     "HUBTRIAGE_BEDROCK_MODEL": "example.model-1:0",
+    "HUBTRIAGE_EVIDENCE_BUCKET": "hubtriage-evidence-111122223333",
     "AWS_REGION": "us-east-1",
 }
 
@@ -57,9 +59,10 @@ def replayed(monkeypatch):
     return seen
 
 
-def hosted(securityhub, tmp_path, logged):
+def hosted(securityhub, tmp_path, logged, s3=None):
     config = lambda_handler.settings(ENV)
-    return lambda_handler.triage_handle(Session(securityhub), ENV, config, str(tmp_path), logged.append)
+    keep = lambda_handler.keeper(s3 if s3 is not None else FakeS3(), config["evidence_bucket"], config["model"])
+    return lambda_handler.triage_handle(Session(securityhub), ENV, config, str(tmp_path), logged.append, keep)
 
 
 # ------------------------------------------------------------------ batches
@@ -117,6 +120,7 @@ def test_an_account_without_an_enrich_role_leaves_its_message_for_the_dead_lette
     {"HUBTRIAGE_LLM": "local,bedrock"},
     {"HUBTRIAGE_AGENT_ROLE_ARN": ""},
     {"HUBTRIAGE_BEDROCK_MODEL": ""},
+    {"HUBTRIAGE_EVIDENCE_BUCKET": ""},
 ])
 def test_the_function_runs_only_against_bedrock_and_only_as_the_agent(change):
     with pytest.raises(lambda_handler.Misconfigured):
@@ -139,10 +143,10 @@ def test_the_agent_session_is_built_from_the_assumed_role():
 # ------------------------------------------------------------------ end to end
 
 
-def test_an_event_becomes_a_verdict_written_back_and_logged(replayed, tmp_path):
+def test_an_event_becomes_a_verdict_kept_written_back_and_logged(replayed, tmp_path):
     doc = raw_finding()
-    securityhub, logged = FakeHub(doc), []
-    session_handle = hosted(securityhub, tmp_path, logged)
+    securityhub, logged, s3 = FakeHub(doc), [], FakeS3()
+    session_handle = hosted(securityhub, tmp_path / "work", logged, s3)
     failed, _ = run(records(event(doc)), session_handle)
     assert failed == []
     (update,) = securityhub.updates
@@ -152,6 +156,32 @@ def test_an_event_becomes_a_verdict_written_back_and_logged(replayed, tmp_path):
     assert verdict["verdict"] == "true_positive" and verdict["admitted"]
     assert verdict["ledger"] == update["UserDefinedFields"]["hubtriage_ledger"]
     assert verdict["note"] == update["Note"]["Text"]
+    # The kept case proves the hash the note was written with.
+    (prefix,) = archive.runs(s3, ENV["HUBTRIAGE_EVIDENCE_BUCKET"], doc["Id"])
+    assert verdict["evidence"] == f"s3://{ENV['HUBTRIAGE_EVIDENCE_BUCKET']}/{prefix}"
+    back = archive.fetch(s3, ENV["HUBTRIAGE_EVIDENCE_BUCKET"], prefix, tmp_path / "back")
+    assert archive.check(back).ok and archive.check(back).head == update["UserDefinedFields"]["hubtriage_ledger"]
+
+
+def test_evidence_that_cannot_be_kept_writes_nothing_back_and_fails_the_invocation(replayed, tmp_path):
+    doc = raw_finding()
+    securityhub, s3 = FakeHub(doc), FakeS3()
+    s3.refuse = "AccessDenied"
+    with pytest.raises(archive.EvidenceNotSaved):
+        run(records(event(doc)), hosted(securityhub, tmp_path, [], s3))
+    assert securityhub.updates == [] and doc["Workflow"]["Status"] == "NEW"
+
+
+def test_a_retry_after_a_failed_save_keeps_its_own_case_and_writes_back_once(replayed, tmp_path):
+    doc = raw_finding()
+    securityhub, s3 = FakeHub(doc), FakeS3()
+    s3.refuse = "SlowDown"
+    with pytest.raises(archive.EvidenceNotSaved):
+        run(records(event(doc)), hosted(securityhub, tmp_path / "first", [], s3))
+    s3.refuse = None
+    failed, _ = run(records(event(doc)), hosted(securityhub, tmp_path / "second", [], s3))
+    assert failed == [] and len(securityhub.updates) == 1
+    assert len(archive.runs(s3, ENV["HUBTRIAGE_EVIDENCE_BUCKET"], doc["Id"])) == 1
 
 
 def test_a_model_outage_writes_nothing_and_fails_the_invocation(replayed, tmp_path):

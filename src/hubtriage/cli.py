@@ -11,6 +11,7 @@
     hubtriage resume THREAD approve|reject   graph engine: finish one
     hubtriage consume --queue-url URL   live: findings from the SQS queue, recorded as cases
     hubtriage check-iam --finding-id ID live: prove the agent's IAM limits on a sample finding
+    hubtriage fetch FINDING_ID          live: a hosted triage's case, from the evidence bucket
     hubtriage status                    live: read-only health of the security account
     hubtriage lab --instance ID         live: the stage-21 lab instance, and GuardDuty's view of it
     hubtriage sample [--wait SECONDS]   live: generate GuardDuty samples, wait for the queue
@@ -32,7 +33,7 @@ from pathlib import Path
 
 from witness.store import Store
 
-from . import cases, consumer, evidence, guardrails, hub, lab, live, llm, models, prompt, verdict
+from . import archive, cases, consumer, evidence, guardrails, hub, lab, live, llm, models, prompt, verdict
 from .clients import Cassette, EnrichRoleUnavailable, Recorder, needs_login
 from .findings import Finding
 from .triage import require_answer
@@ -407,12 +408,52 @@ def cmd_consume(args) -> int:
     return 1 if tally.failed else 0
 
 
+def _evidence_bucket(session, given: str | None, region: str) -> str:
+    if given:
+        return given
+    return live.evidence_bucket(session.client("sts", region_name=region).get_caller_identity()["Account"])
+
+
+def cmd_fetch(args) -> int:
+    import boto3
+
+    session = boto3.Session()
+    s3 = session.client("s3", region_name=args.region)
+    bucket = _evidence_bucket(session, args.bucket, args.region)
+    found = archive.runs(s3, bucket, args.finding)
+    if not found:
+        print(f"no case kept for {archive.short_id(args.finding)} in {bucket}", file=sys.stderr)
+        return 1
+    if args.list:
+        for prefix in found:
+            print(archive.run_name(prefix))
+        return 0
+    chosen = [p for p in found if args.run in (None, archive.run_name(p), p)]
+    if not chosen:
+        print(f"no run {args.run!r}; `hubtriage fetch {args.finding} --list` names them", file=sys.stderr)
+        return 1
+    directory = archive.fetch(s3, bucket, chosen[-1], Path(args.out) / archive.run_name(chosen[-1]))
+    print(directory)
+    result = archive.check(directory)
+    if result.ok:
+        print(f"  ledger intact, head {result.head[:16]} is the one the finding's note names")
+    for problem in result.problems:
+        print(f"  {problem}")
+    print(f"  replay:  hubtriage triage {directory}")
+    print(f"  fixture: hubtriage scrub {directory} fixtures/recorded/<name>")
+    return 0 if result.ok else 1
+
+
 def cmd_check_iam(args) -> int:
     import boto3
 
-    securityhub = boto3.Session().client("securityhub", region_name=args.region)
+    session = boto3.Session()
+    securityhub = session.client("securityhub", region_name=args.region)
     raw = hub.read(securityhub, args.finding_id)
     probes = guardrails.check(securityhub, raw)
+    probes += guardrails.evidence_probes(
+        session.client("s3", region_name=args.region), _evidence_bucket(session, args.evidence_bucket, args.region)
+    )
     for probe in probes:
         print(f"{'ok  ' if probe.ok else 'FAIL'} {probe.name:28} expected {probe.expected}, got {probe.got}")
     failed = sum(not probe.ok for probe in probes)
@@ -601,8 +642,20 @@ def main(argv: list[str] | None = None) -> int:
 
     p = sub.add_parser("check-iam", help="live: try every write the agent must be refused")
     p.add_argument("--finding-id", required=True, help="a GuardDuty sample; anything else is refused")
+    p.add_argument("--evidence-bucket", default=os.environ.get("HUBTRIAGE_EVIDENCE_BUCKET"),
+                   help="default hubtriage-evidence-<this account>")
     p.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
     p.set_defaults(fn=cmd_check_iam)
+
+    p = sub.add_parser("fetch", help="live: bring a hosted triage's case back from the evidence bucket")
+    p.add_argument("finding", help="the finding's id, or its last part as case directories are named")
+    p.add_argument("--run", help="one triage of it, as --list names them; default the latest")
+    p.add_argument("--list", action="store_true", help="list the finding's kept triages, oldest first")
+    p.add_argument("--out", default="recordings")
+    p.add_argument("--bucket", default=os.environ.get("HUBTRIAGE_EVIDENCE_BUCKET"),
+                   help="default hubtriage-evidence-<this account>")
+    p.add_argument("--region", default=os.environ.get("AWS_REGION", "us-east-1"))
+    p.set_defaults(fn=cmd_fetch)
 
     region = os.environ.get("AWS_REGION", "us-east-1")
     p = sub.add_parser("status", help="live: read-only health of the security account")

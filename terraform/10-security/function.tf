@@ -5,9 +5,10 @@
 # `python scripts/build_lambda.py build` before a plan; the code is in
 # src/hubtriage/lambda_handler.py.
 #
-# The function's own role can do three things: take messages off the queue (the
-# event source mapping polls with it), write this function's logs, and assume
-# hubtriage-agent. Every triage runs as hubtriage-agent, so the function can do
+# The function's own role can do four things: take messages off the queue (the
+# event source mapping polls with it), write this function's logs, assume
+# hubtriage-agent, and add each triage's case to the evidence bucket
+# (evidence.tf). Every triage runs as hubtriage-agent, so the function can do
 # no more than the agent can, its denies included, and hubtriage-enrich in the
 # member accounts keeps trusting exactly one principal.
 #
@@ -60,6 +61,14 @@ data "aws_iam_policy_document" "function" {
     actions   = ["sts:AssumeRole"]
     resources = [aws_iam_role.agent.arn]
   }
+
+  # With the function's own credentials, not the agent's (evidence.tf). Write
+  # only: no Get, List or Delete, and the bucket policy refuses an overwrite.
+  statement {
+    sid       = "KeepEvidence"
+    actions   = ["s3:PutObject"]
+    resources = ["${local.evidence_bucket_arn}/cases/*"]
+  }
 }
 
 resource "aws_iam_role" "function" {
@@ -101,6 +110,7 @@ resource "aws_lambda_function" "triage" {
       HUBTRIAGE_AGENT_ROLE_ARN  = aws_iam_role.agent.arn
       HUBTRIAGE_ENRICH_ROLE     = "hubtriage-enrich"
       HUBTRIAGE_PRODUCT         = "GuardDuty"
+      HUBTRIAGE_EVIDENCE_BUCKET = local.evidence_bucket
     }
   }
 
@@ -109,7 +119,8 @@ resource "aws_lambda_function" "triage" {
     log_group  = aws_cloudwatch_log_group.function.name
   }
 
-  depends_on = [aws_iam_role_policy.function]
+  # The bucket's policy first, so no case is written before the agent is shut out.
+  depends_on = [aws_iam_role_policy.function, aws_s3_bucket_policy.evidence]
 
   lifecycle {
     precondition {

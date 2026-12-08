@@ -108,8 +108,12 @@ def test_the_alert_rule_matches_what_the_agent_writes():
 
 def test_the_command_exits_nonzero_when_a_rule_fails(monkeypatch, capsys):
     boto3 = pytest.importorskip("boto3")
-    leaky = RuleHub(leaks="Types")
-    monkeypatch.setattr(boto3.Session, "client", lambda self, *a, **kw: leaky)
+    from test_archive import FakeS3
+
+    leaky, s3 = RuleHub(leaks="Types"), FakeS3()
+    s3.refuse = "AccessDenied"
+    monkeypatch.setattr(boto3.Session, "client", lambda self, name, **kw: s3 if name == "s3" else leaky)
     monkeypatch.setattr(hub, "read", lambda securityhub, finding_id: SAMPLE)
-    assert cli.main(["check-iam", "--finding-id", SAMPLE["Id"]]) == 1
-    assert "FAIL" in capsys.readouterr().out
+    assert cli.main(["check-iam", "--finding-id", SAMPLE["Id"], "--evidence-bucket", "b"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL Types" in out and "ok   evidence: write" in out

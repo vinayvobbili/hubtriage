@@ -32,6 +32,12 @@ variable "function_package" {
   default     = "../../build/lambda/hubtriage-triage.zip"
 }
 
+variable "evidence_retention_days" {
+  description = "How long the hosted agent's case directories (evidence.tf) are kept before S3 expires them."
+  type        = number
+  default     = 90
+}
+
 variable "function_log_retention_days" {
   description = "How long the triage function's logs, one line per verdict, are kept."
   type        = number

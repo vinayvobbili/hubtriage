@@ -3,7 +3,7 @@
 | Stage | Runs as | Builds |
 |---|---|---|
 | `00-org` | your Identity Center session, management account | budget, organization (imported), centralized root access, OUs, the security and workload accounts, delegated admins for GuardDuty and CloudTrail, SCPs |
-| `10-security` | the same session, assuming `OrganizationAccountAccessRole` into security | GuardDuty org configuration, the security account's hub followed by its delegation, Security Hub members, the organization trail and its bucket, EventBridge → SQS, email alerts, the `hubtriage-agent` role, `hubtriage-enrich`, the triage function on the queue |
+| `10-security` | the same session, assuming `OrganizationAccountAccessRole` into security | GuardDuty org configuration, the security account's hub followed by its delegation, Security Hub members, the organization trail and its bucket, EventBridge → SQS, email alerts, the `hubtriage-agent` role, `hubtriage-enrich`, the triage function on the queue and its evidence bucket |
 | `20-workload` | the same, into workload | `hubtriage-enrich` |
 | `21-lab-ssh` | the same, into workload | a lab: one `t4g.nano` with SSH open to the internet and no way in, to draw real GuardDuty findings. Costs about a cent an hour; `destroy` it when done. Check it with `hubtriage lab --instance <id>` |
 
@@ -53,6 +53,12 @@ terraform -chdir=10-security apply function.tfplan
 `triage_function_enabled = false` in `terraform.tfvars` switches its trigger off (messages then wait on
 the queue for `hubtriage consume`); removing the function is `terraform destroy` with
 `-target=aws_lambda_event_source_mapping.findings -target=aws_lambda_function.triage`.
+
+The function keeps each triage's case in an evidence bucket (`evidence.tf`), `hubtriage-evidence-<account>`:
+private, TLS only, SSE-S3, new objects only (a write without `If-None-Match` is refused), written by the
+function's own role alone, closed to `hubtriage-agent`, and expired after `evidence_retention_days` (default
+90). `hubtriage fetch <finding id>` reads a case back with your Identity Center session. A non-empty
+bucket blocks `terraform destroy` of it: empty it first if you mean to remove it.
 
 Read the plan before each apply. Stage 00's import should show the organization as
 *imported*, not *created*, and its service-access list as the complete set.

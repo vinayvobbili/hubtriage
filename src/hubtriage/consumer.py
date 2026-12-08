@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import hub
+from .archive import EvidenceNotSaved
 from .clients import EnrichRoleUnavailable, is_unavailable, needs_login
 from .findings import Finding
 from .triage import NoModelAnswered, Result, require_answer
@@ -67,8 +68,14 @@ def _refused(tally: Tally, e: EnrichRoleUnavailable, log: Callable[[str], None])
 
 
 def stops_the_run(error: Exception) -> bool:
-    """A failure that is not about the message: going on would spend every message's receives."""
-    return is_unavailable(error) or needs_login(error) or isinstance(error, NoModelAnswered)
+    """A failure that is not about the message: going on would spend every message's receives.
+
+    The hosted agent's evidence bucket refusing a write is one: every finding would
+    meet it, so the run stops before any of them is written back without its case.
+    """
+    return (
+        is_unavailable(error) or needs_login(error) or isinstance(error, (NoModelAnswered, EvidenceNotSaved))
+    )
 
 
 def handle_body(
