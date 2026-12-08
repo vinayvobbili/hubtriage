@@ -56,6 +56,10 @@ def _topic_arn(sns: Any) -> str | None:
     return None
 
 
+# Both alarms treat missing data as fine, so "no data" only means one just created.
+_NOT_FIRING = ("OK", "INSUFFICIENT_DATA")
+
+
 def _alarm_state(cloudwatch: Any, name: str) -> str:
     alarms = cloudwatch.describe_alarms(AlarmNames=[name])["MetricAlarms"]
     return alarms[0]["StateValue"] if alarms else "missing"
@@ -87,7 +91,7 @@ def function_lines(lam: Any, cloudwatch: Any) -> list[Line]:
         bool(mappings) and all(m["State"] in ("Enabled", "Disabled") for m in mappings),
     ))
     state = _alarm_state(cloudwatch, FUNCTION_ALARM)
-    lines.append(Line("function error alarm", state, state == "OK"))
+    lines.append(Line("function error alarm", state, state in _NOT_FIRING))
     return lines
 
 
@@ -141,7 +145,7 @@ def status(session: Any, region: str) -> list[Line]:
     ))
 
     state = _alarm_state(client("cloudwatch"), ALARM)
-    lines.append(Line("dead-letter alarm", state, state == "OK"))
+    lines.append(Line("dead-letter alarm", state, state in _NOT_FIRING))
     lines += function_lines(client("lambda"), client("cloudwatch"))
 
     account = client("sts").get_caller_identity()["Account"]

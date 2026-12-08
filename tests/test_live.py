@@ -143,6 +143,13 @@ def test_a_function_not_deployed_or_switched_off_is_shown_not_failed():
     assert "triage trigger" not in lines
 
 
+def test_a_new_alarm_with_no_data_yet_is_ok():
+    fake = Fake()
+    fake.alarm = fake.function_alarm = "INSUFFICIENT_DATA"
+    lines = by_name(fake)
+    assert lines["dead-letter alarm"].ok and lines["function error alarm"].ok
+
+
 def test_samples_go_to_the_accounts_own_detector():
     fake = Fake()
     live.generate_samples(fake)
