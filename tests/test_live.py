@@ -27,6 +27,9 @@ class Fake:
         self.subscription = "arn:confirmed"
         self.depth = {"hubtriage-findings": ("0", "0"), "hubtriage-findings-dlq": ("0", "0")}
         self.alarm = "OK"
+        self.function_alarm = "OK"
+        self.function = {"State": "Active", "LastUpdateStatus": "Successful"}
+        self.trigger = "Enabled"
         self.samples = []
         self.alarm_set = []
         self.received = 0
@@ -68,7 +71,18 @@ class Fake:
         return {"Subscriptions": [{"SubscriptionArn": self.subscription}]}
 
     def describe_alarms(self, AlarmNames):
-        return {"MetricAlarms": [{"StateValue": self.alarm}]}
+        state = self.function_alarm if AlarmNames == [live.FUNCTION_ALARM] else self.alarm
+        return {"MetricAlarms": [{"StateValue": state}]}
+
+    def get_function_configuration(self, FunctionName):
+        if self.function is None:
+            error = RuntimeError("not found")
+            error.response = {"Error": {"Code": "ResourceNotFoundException"}}
+            raise error
+        return self.function
+
+    def list_event_source_mappings(self, FunctionName):
+        return {"EventSourceMappings": [{"State": self.trigger, "ScalingConfig": {"MaximumConcurrency": 2}}]}
 
     def get_caller_identity(self):
         return {"Account": ACCOUNT}
@@ -106,6 +120,9 @@ def test_status_never_receives_a_message():
         (lambda f: setattr(f, "subscription", "PendingConfirmation"), "alert emails"),
         (lambda f: setattr(f, "alarm", "ALARM"), "dead-letter alarm"),
         (lambda f: f.depth.update({"hubtriage-findings-dlq": ("1", "0")}), "dead-letter queue"),
+        (lambda f: f.function.update(LastUpdateStatus="Failed"), "triage function"),
+        (lambda f: setattr(f, "trigger", "Updating"), "triage trigger"),
+        (lambda f: setattr(f, "function_alarm", "ALARM"), "function error alarm"),
     ],
 )
 def test_each_problem_fails_its_own_line(change, name):
@@ -114,6 +131,16 @@ def test_each_problem_fails_its_own_line(change, name):
     lines = by_name(fake)
     assert not lines[name].ok
     assert [n for n, line in lines.items() if not line.ok] == [name]
+
+
+def test_a_function_not_deployed_or_switched_off_is_shown_not_failed():
+    fake = Fake()
+    fake.trigger = "Disabled"
+    assert by_name(fake)["triage trigger"].ok
+    fake.function = None
+    lines = by_name(fake)
+    assert lines["triage function"].ok and "not deployed" in lines["triage function"].value
+    assert "triage trigger" not in lines
 
 
 def test_samples_go_to_the_accounts_own_detector():

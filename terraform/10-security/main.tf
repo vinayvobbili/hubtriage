@@ -294,9 +294,19 @@ resource "aws_sqs_queue" "dlq" {
   sqs_managed_sse_enabled   = true
 }
 
+locals {
+  findings_queue = "hubtriage-findings"
+  # Spelled out for the policies, so a change to the queue's settings does not
+  # defer reading them to apply time and hide them from the plan.
+  findings_queue_arn = "arn:aws:sqs:${var.region}:${local.security_account}:${local.findings_queue}"
+}
+
+# Visibility: six times the triage function's timeout (function.tf), as AWS
+# advises for a queue that feeds a function. `hubtriage consume` sets its own on
+# each receive.
 resource "aws_sqs_queue" "findings" {
-  name                       = "hubtriage-findings"
-  visibility_timeout_seconds = 300
+  name                       = local.findings_queue
+  visibility_timeout_seconds = local.function_timeout * 6
   message_retention_seconds  = 345600
   sqs_managed_sse_enabled    = true
   redrive_policy = jsonencode({
@@ -329,7 +339,7 @@ resource "aws_cloudwatch_event_target" "queue" {
 data "aws_iam_policy_document" "queue" {
   statement {
     actions   = ["sqs:SendMessage"]
-    resources = [aws_sqs_queue.findings.arn]
+    resources = [local.findings_queue_arn]
     principals {
       type        = "Service"
       identifiers = ["events.amazonaws.com"]

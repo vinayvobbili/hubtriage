@@ -1,0 +1,176 @@
+"""The hosted agent: which messages Lambda may delete, and which failures keep every finding open."""
+
+from __future__ import annotations
+
+import pytest
+from test_consumer import CASE, FakeHub, event, no_model, raw_finding
+
+from hubtriage import clients, lambda_handler, llm
+from hubtriage.clients import Cassette
+from hubtriage.triage import NoModelAnswered
+
+ENV = {
+    "HUBTRIAGE_LLM": "bedrock",
+    "HUBTRIAGE_AGENT_ROLE_ARN": "arn:aws:iam::111122223333:role/hubtriage-agent",
+    "HUBTRIAGE_BEDROCK_MODEL": "example.model-1:0",
+    "AWS_REGION": "us-east-1",
+}
+
+
+def records(*bodies: str) -> list[dict]:
+    return [{"messageId": f"m{i}", "body": b} for i, b in enumerate(bodies)]
+
+
+def failures(response: dict) -> list[str]:
+    return [f["itemIdentifier"] for f in response["batchItemFailures"]]
+
+
+def run(batch, handle, remaining_ms=lambda: 300_000):
+    logged = []
+    response = lambda_handler.process(batch, handle, remaining_ms=remaining_ms, log=logged.append)
+    return failures(response), logged
+
+
+class Session:
+    """The agent's session: Security Hub is the fake, and the test says what Bedrock gets."""
+
+    def __init__(self, securityhub):
+        self.securityhub = securityhub
+
+    def client(self, name, region_name=None):
+        assert name == "securityhub"
+        return self.securityhub
+
+
+@pytest.fixture
+def replayed(monkeypatch):
+    """Enrichment from the case's cassette and the judge from its recorded answer, built the
+    way the function builds them; `seen` holds the session the judge was given."""
+    seen = {}
+
+    def from_env(env, session=None):
+        seen["session"] = session
+        return seen.get("judge") or llm.recorded(CASE / "model_output.json")
+
+    monkeypatch.setattr(llm, "from_env", from_env)
+    monkeypatch.setattr(clients, "AwsClient", lambda **kw: Cassette(CASE / "cassette"))
+    return seen
+
+
+def hosted(securityhub, tmp_path, logged):
+    config = lambda_handler.settings(ENV)
+    return lambda_handler.triage_handle(Session(securityhub), ENV, config, str(tmp_path), logged.append)
+
+
+# ------------------------------------------------------------------ batches
+
+
+def test_only_the_failed_message_is_reported_and_the_rest_are_deleted():
+    def handle(raw):
+        if raw["Id"] == "bad":
+            raise RuntimeError("boom")
+
+    failed, logged = run(records(event({"Id": "a"}), event({"Id": "bad"}), "not json"), handle)
+    assert failed == ["m1", "m2"]
+    assert [entry["event"] for entry in logged] == ["left_on_queue", "left_on_queue"]
+
+
+def test_a_failure_that_is_not_about_the_message_fails_the_invocation():
+    def handle(raw):
+        raise NoModelAnswered("every backend is down")
+
+    with pytest.raises(NoModelAnswered):
+        run(records(event({"Id": "a"}), event({"Id": "b"})), handle)
+
+
+def test_after_an_answered_message_a_stop_keeps_that_answer_and_returns_the_rest():
+    def handle(raw):
+        if raw["Id"] != "a":
+            raise NoModelAnswered("every backend is down")
+
+    failed, logged = run(records(event({"Id": "a"}), event({"Id": "b"}), event({"Id": "c"})), handle)
+    assert failed == ["m1", "m2"]
+    assert logged[-1]["event"] == "stopped" and logged[-1]["left_on_queue"] == 2
+
+
+def test_no_message_is_started_without_time_to_finish_it():
+    handled = []
+    left = iter([300_000, lambda_handler.STOP_MARGIN_MS - 1])
+    failed, logged = run(records(event({"Id": "a"}), event({"Id": "b"})), handled.append, lambda: next(left))
+    assert handled == [{"Id": "a"}] and failed == ["m1"]
+    assert logged[-1] == {"event": "out_of_time", "left_on_queue": 1}
+
+
+def test_an_account_without_an_enrich_role_leaves_its_message_for_the_dead_letter_queue():
+    def handle(raw):
+        raise clients.EnrichRoleUnavailable("could not assume", account_id="444455556666")
+
+    failed, logged = run(records(event({"Id": "a"})), handle)
+    assert failed == ["m0"] and "could not assume" in logged[0]["detail"]
+
+
+# ------------------------------------------------------------------ settings
+
+
+@pytest.mark.parametrize("change", [
+    {"HUBTRIAGE_LLM": "claude"},
+    {"HUBTRIAGE_LLM": "local,bedrock"},
+    {"HUBTRIAGE_AGENT_ROLE_ARN": ""},
+    {"HUBTRIAGE_BEDROCK_MODEL": ""},
+])
+def test_the_function_runs_only_against_bedrock_and_only_as_the_agent(change):
+    with pytest.raises(lambda_handler.Misconfigured):
+        lambda_handler.settings({**ENV, **change})
+
+
+def test_the_agent_session_is_built_from_the_assumed_role():
+    class Sts:
+        def assume_role(self, **kw):
+            self.kw = kw
+            return {"Credentials": {"AccessKeyId": "ASIA-EXAMPLE-AGENT", "SecretAccessKey": "s",
+                                    "SessionToken": "t"}}
+
+    sts = Sts()
+    made = lambda_handler.agent_session(sts, ENV["HUBTRIAGE_AGENT_ROLE_ARN"], "lambda-" + "x" * 80, dict)
+    assert made["aws_access_key_id"] == "ASIA-EXAMPLE-AGENT"
+    assert sts.kw["RoleArn"] == ENV["HUBTRIAGE_AGENT_ROLE_ARN"] and len(sts.kw["RoleSessionName"]) == 64
+
+
+# ------------------------------------------------------------------ end to end
+
+
+def test_an_event_becomes_a_verdict_written_back_and_logged(replayed, tmp_path):
+    doc = raw_finding()
+    securityhub, logged = FakeHub(doc), []
+    session_handle = hosted(securityhub, tmp_path, logged)
+    failed, _ = run(records(event(doc)), session_handle)
+    assert failed == []
+    (update,) = securityhub.updates
+    assert update["VerificationState"] == "TRUE_POSITIVE"
+    assert replayed["session"].securityhub is securityhub  # Bedrock is called as the agent too
+    (verdict,) = [entry for entry in logged if entry["event"] == "verdict"]
+    assert verdict["verdict"] == "true_positive" and verdict["admitted"]
+    assert verdict["ledger"] == update["UserDefinedFields"]["hubtriage_ledger"]
+    assert verdict["note"] == update["Note"]["Text"]
+
+
+def test_a_model_outage_writes_nothing_and_fails_the_invocation(replayed, tmp_path):
+    doc = raw_finding()
+    securityhub = FakeHub(doc)
+    replayed["judge"] = no_model
+    with pytest.raises(NoModelAnswered):
+        run(records(event(doc)), hosted(securityhub, tmp_path, []))
+    assert securityhub.updates == [] and doc["Workflow"]["Status"] == "NEW"
+
+
+def test_a_second_delivery_in_one_batch_writes_once(replayed, tmp_path):
+    class LaggingHub(FakeHub):
+        def batch_update_findings(self, **update):
+            response = super().batch_update_findings(**update)
+            doc["Workflow"] = {"Status": "NEW"}  # the hub still says NEW for a while
+            return response
+
+    doc = raw_finding()
+    securityhub = LaggingHub(doc)
+    failed, _ = run(records(event(doc), event(doc)), hosted(securityhub, tmp_path, []))
+    assert failed == [] and len(securityhub.updates) == 1

@@ -1,0 +1,196 @@
+"""The agent as an AWS Lambda function, fed by the findings queue.
+
+`hubtriage consume` on a laptop, without the laptop. Lambda's event source mapping
+receives messages from the queue and hands them over; the function answers with
+the ones that failed (ReportBatchItemFailures), and Lambda deletes the rest. So the
+consumer's one rule holds unchanged: a message is deleted only once every finding
+in it has been answered (`consumer.handle_body` decides, for both).
+
+Two kinds of failure, told apart the same way `drain` tells them apart:
+
+- About one message: not a findings event, a finding the hub would not take, an
+  account with no enrich role (the management account). It is reported as a batch
+  item failure; SQS retries it and, after its receives, parks it in the dead-letter
+  queue, whose alarm emails.
+- Not about the message (`consumer.stops_the_run`: no model answered, AWS
+  unreachable or throttling, the agent's role refused): the invocation raises, so
+  the whole batch goes back on the queue and the function's error alarm emails.
+  A message already answered in the same batch is kept: the rest are reported as
+  failures instead, and the next invocation meets the same failure first.
+
+Credentials: the execution role can take messages off the queue, write this
+function's logs and assume hubtriage-agent, nothing else. Everything a triage does
+(read and write findings, assume hubtriage-enrich, call Bedrock) is done as
+hubtriage-agent, so the function can do no more than the agent can, denies
+included, and `hubtriage check-iam` proves its limits too.
+
+Records: a function's disk does not outlive the invocation. The case directory a
+local run keeps (cassette, ledger, prompt) is written to a temporary directory and
+dropped; each verdict is logged as one JSON line instead (see `verdict_record`).
+
+Configured by terraform/10-security:
+
+    HUBTRIAGE_AGENT_ROLE_ARN  the role every triage runs as
+    HUBTRIAGE_LLM             must be "bedrock": no public model API is called from here
+    HUBTRIAGE_BEDROCK_MODEL   the model id; HUBTRIAGE_BEDROCK_TIMEOUT, seconds per reply
+    HUBTRIAGE_ENRICH_ROLE     default hubtriage-enrich
+    HUBTRIAGE_PRODUCT         default GuardDuty
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from typing import Any, Callable, Mapping
+
+from . import cases, consumer, llm
+from .triage import Result
+
+# A message is not started with less than this left: a timeout would cost the whole
+# batch's report, and the answered messages in it would be triaged again.
+STOP_MARGIN_MS = 60_000
+SESSION_SECONDS = 900
+
+
+class Misconfigured(RuntimeError):
+    pass
+
+
+def settings(env: Mapping[str, str]) -> dict:
+    """The function's configuration, refused unless it can only reach Bedrock."""
+    if env.get("HUBTRIAGE_LLM", "").strip() != "bedrock":
+        raise Misconfigured("the function only calls Bedrock: set HUBTRIAGE_LLM=bedrock")
+    missing = [k for k in ("HUBTRIAGE_AGENT_ROLE_ARN", "HUBTRIAGE_BEDROCK_MODEL") if not env.get(k)]
+    if missing:
+        raise Misconfigured(f"not set: {', '.join(missing)}")
+    return {
+        "role_arn": env["HUBTRIAGE_AGENT_ROLE_ARN"],
+        "model": env["HUBTRIAGE_BEDROCK_MODEL"],
+        "enrich_role": env.get("HUBTRIAGE_ENRICH_ROLE") or "hubtriage-enrich",
+        "product": env.get("HUBTRIAGE_PRODUCT") or "GuardDuty",
+        "region": env.get("AWS_REGION") or "us-east-1",
+    }
+
+
+def agent_session(sts: Any, role_arn: str, name: str, make_session: Callable[..., Any] | None = None) -> Any:
+    """A boto3 session as the agent's role. A refusal here is raised: nothing can be triaged."""
+    creds = sts.assume_role(RoleArn=role_arn, RoleSessionName=name[:64], DurationSeconds=SESSION_SECONDS)[
+        "Credentials"
+    ]
+    if make_session is None:
+        import boto3
+
+        make_session = boto3.Session
+    return make_session(
+        aws_access_key_id=creds["AccessKeyId"],
+        aws_secret_access_key=creds["SecretAccessKey"],
+        aws_session_token=creds["SessionToken"],
+    )
+
+
+def verdict_record(result: Result, model: str) -> dict:
+    """What stays of a triage once the function's disk is gone, as one log line.
+
+    The admitted and refused claims, the model's own answer and the note as written
+    back. Not the evidence: the AWS answers the claims were checked against, and the
+    ledger the note's hash points at, are not kept.
+    """
+    d, f = result.decision, result.finding
+    return {
+        "event": "verdict",
+        "finding_id": f.id,
+        "account_id": f.account_id,
+        "title": f.title,
+        "severity": f.severity,
+        "verdict": d.verdict,
+        "model_verdict": d.model_verdict,
+        "model": model,
+        "reason": d.reason,
+        "admitted": [o.claim.text for o in d.admitted],
+        "refused": [{"claim": o.claim.text, "why": o.reason.split("; available:")[0]} for o in d.refused],
+        "note": result.update.get("Note", {}).get("Text", ""),
+        "ledger": result.update.get("UserDefinedFields", {}).get("hubtriage_ledger", ""),
+        "answer": result.answer,
+    }
+
+
+def process(
+    records: list[dict],
+    handle: Callable[[dict], None],
+    *,
+    remaining_ms: Callable[[], int],
+    log: Callable[[dict], None],
+) -> dict:
+    """One batch from the event source mapping, as a partial batch response."""
+    failed: list[str] = []
+    answered = 0
+    tally = consumer.Tally()
+
+    def note(text: str) -> None:
+        log({"event": "left_on_queue", "detail": text})
+
+    for i, record in enumerate(records):
+        rest = [r["messageId"] for r in records[i:]]
+        if remaining_ms() < STOP_MARGIN_MS:
+            log({"event": "out_of_time", "left_on_queue": len(rest)})
+            failed += rest
+            break
+        tally.messages += 1
+        try:
+            ok = consumer.handle_body(record["body"], handle, tally, note)
+        except Exception as e:
+            if not answered:
+                raise  # the batch goes back whole, and the error alarm sees it
+            log({"event": "stopped", "error": f"{type(e).__name__}: {e}", "left_on_queue": len(rest)})
+            failed += rest
+            break
+        if ok:
+            answered += 1
+        else:
+            failed.append(record["messageId"])
+    return {"batchItemFailures": [{"itemIdentifier": m} for m in failed]}
+
+
+def emit(record: dict) -> None:
+    """One JSON object per line: CloudWatch Logs Insights reads its fields as they are."""
+    print(json.dumps(record, default=str), flush=True)
+
+
+def triage_handle(
+    session: Any, env: Mapping[str, str], config: dict, out: str, log: Callable[[dict], None]
+) -> Callable[[dict], None]:
+    """The per-finding step of `hubtriage consume --write-back`, as the agent's session."""
+    from .clients import AwsClient
+
+    securityhub = session.client("securityhub", region_name=config["region"])
+    judge = llm.from_env(env, session=session)
+    live = AwsClient(enrich_role=config["enrich_role"], session=session)
+    answered: set[str] = set()
+
+    def record(current: dict) -> Result:
+        with cases.untouched_if_unenriched(cases.case_dir(current, out)):
+            return cases.record(current, out, live, judge)
+
+    def handle(raw: dict) -> None:
+        result = consumer.triage_new(
+            securityhub, raw, record, write_back=True, product=config["product"], answered=answered,
+            log=lambda text: log({"event": "skipped", "detail": text}),
+        )
+        if result is not None:
+            log(verdict_record(result, config["model"]))
+
+    return handle
+
+
+def handler(event: dict, context: Any) -> dict:
+    import boto3
+
+    config = settings(os.environ)
+    session = agent_session(
+        boto3.client("sts", region_name=config["region"]), config["role_arn"],
+        f"lambda-{context.aws_request_id}",
+    )
+    with tempfile.TemporaryDirectory(prefix="hubtriage-") as out:
+        handle = triage_handle(session, os.environ, config, out, emit)
+        return process(event["Records"], handle, remaining_ms=context.get_remaining_time_in_millis, log=emit)

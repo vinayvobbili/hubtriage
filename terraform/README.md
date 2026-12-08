@@ -3,7 +3,7 @@
 | Stage | Runs as | Builds |
 |---|---|---|
 | `00-org` | your Identity Center session, management account | budget, organization (imported), centralized root access, OUs, the security and workload accounts, delegated admins for GuardDuty and CloudTrail, SCPs |
-| `10-security` | the same session, assuming `OrganizationAccountAccessRole` into security | GuardDuty org configuration, the security account's hub followed by its delegation, Security Hub members, the organization trail and its bucket, EventBridge → SQS, email alerts, the `hubtriage-agent` role, `hubtriage-enrich` |
+| `10-security` | the same session, assuming `OrganizationAccountAccessRole` into security | GuardDuty org configuration, the security account's hub followed by its delegation, Security Hub members, the organization trail and its bucket, EventBridge → SQS, email alerts, the `hubtriage-agent` role, `hubtriage-enrich`, the triage function on the queue |
 | `20-workload` | the same, into workload | `hubtriage-enrich` |
 | `21-lab-ssh` | the same, into workload | a lab: one `t4g.nano` with SSH open to the internet and no way in, to draw real GuardDuty findings. Costs about a cent an hour; `destroy` it when done. Check it with `hubtriage lab --instance <id>` |
 
@@ -40,6 +40,19 @@ terraform -chdir=20-workload init && terraform -chdir=20-workload apply
 
 Stage 10 needs its own `terraform.tfvars` too, copied from the example, for the alert address.
 After it applies, click the confirmation link AWS emails there, or no alert is delivered.
+
+Stage 10 also deploys the triage function (`function.tf`), so it needs the function's package before
+a plan, and `bedrock_model_arns` set to the one model the function may call:
+
+```bash
+python scripts/build_lambda.py build
+terraform -chdir=10-security plan -out=function.tfplan
+terraform -chdir=10-security apply function.tfplan
+```
+
+`triage_function_enabled = false` in `terraform.tfvars` switches its trigger off (messages then wait on
+the queue for `hubtriage consume`); removing the function is `terraform destroy` with
+`-target=aws_lambda_event_source_mapping.findings -target=aws_lambda_function.triage`.
 
 Read the plan before each apply. Stage 00's import should show the organization as
 *imported*, not *created*, and its service-access list as the complete set.

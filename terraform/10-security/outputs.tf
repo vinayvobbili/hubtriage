@@ -9,3 +9,7 @@ output "findings_queue_url" {
 output "trail_bucket" {
   value = aws_s3_bucket.trail.id
 }
+
+output "triage_function" {
+  value = aws_lambda_function.triage.function_name
+}

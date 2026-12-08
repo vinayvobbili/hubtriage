@@ -1,0 +1,7 @@
+# What the Lambda function needs beyond the runtime's standard library. Locked, with hashes,
+# into requirements.txt by `python scripts/build_lambda.py lock`.
+#
+# boto3 is bundled, not taken from the runtime: the runtime's copy lags the SDK by months, and
+# llm.bedrock asks Converse for structured output, which an older botocore refuses to send.
+witness-cli>=0.2.0
+boto3>=1.43

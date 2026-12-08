@@ -419,8 +419,9 @@ def failover(*judges: Judge) -> Judge:
     return judge
 
 
-def from_env(env: dict | None = None, *, allow_public: bool = False) -> Judge:
-    """Build the judge chain from HUBTRIAGE_* variables.
+def from_env(env: dict | None = None, *, allow_public: bool = False, session: Any = None) -> Judge:
+    """Build the judge chain from HUBTRIAGE_* variables. `session` is the boto3 session Bedrock
+    is called with (the default chain when None).
 
     HUBTRIAGE_LLM        order of backends, e.g. "local,bedrock" (the default) or "bedrock"
     HUBTRIAGE_LOCAL_URLS comma-separated OpenAI-compatible base URLs, tried in order
@@ -467,7 +468,7 @@ def from_env(env: dict | None = None, *, allow_public: bool = False) -> Judge:
         elif backend == "bedrock":
             if env.get("HUBTRIAGE_BEDROCK_MODEL"):
                 chain.append(bedrock(
-                    env["HUBTRIAGE_BEDROCK_MODEL"], region=env.get("AWS_REGION"),
+                    env["HUBTRIAGE_BEDROCK_MODEL"], region=env.get("AWS_REGION"), session=session,
                     max_tokens=int(env.get("HUBTRIAGE_BEDROCK_MAX_TOKENS") or 0),
                     timeout=float(env.get("HUBTRIAGE_BEDROCK_TIMEOUT") or BEDROCK_TIMEOUT),
                 ))

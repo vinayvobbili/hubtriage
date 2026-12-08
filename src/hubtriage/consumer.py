@@ -66,6 +66,39 @@ def _refused(tally: Tally, e: EnrichRoleUnavailable, log: Callable[[str], None])
     log(f"left on the queue: {e}")
 
 
+def stops_the_run(error: Exception) -> bool:
+    """A failure that is not about the message: going on would spend every message's receives."""
+    return is_unavailable(error) or needs_login(error) or isinstance(error, NoModelAnswered)
+
+
+def handle_body(
+    body: str, handle: Callable[[dict], None], tally: Tally, log: Callable[[str], None] = print
+) -> bool:
+    """Run every finding in one message. True means all were answered and it may be deleted.
+
+    A failure in this message counts in `tally` and returns False, so it stays on the
+    queue. A failure that `stops_the_run` is raised. Shared by `drain` and the Lambda
+    function, so the hosted agent and the local one delete under the same rule.
+    """
+    refused_before = tally.refused
+    try:
+        for raw in findings_in(body):
+            try:
+                handle(raw)
+            except EnrichRoleUnavailable as e:
+                _refused(tally, e, log)  # the event's other findings still run
+    except Exception as e:  # noqa: BLE001 - whatever it was, SQS retries, then parks it
+        if stops_the_run(e):
+            raise
+        tally.failed += 1
+        log(f"left on the queue: {type(e).__name__}: {e}")
+        return False
+    if tally.refused > refused_before:
+        tally.failed += 1
+        return False
+    return True
+
+
 def drain(
     sqs: Any,
     queue_url: str,
@@ -101,23 +134,7 @@ def drain(
             return tally
         message = messages[0]
         tally.messages += 1
-        refused_before = tally.refused
-        try:
-            for raw in findings_in(message["Body"]):
-                try:
-                    handle(raw)
-                except EnrichRoleUnavailable as e:
-                    _refused(tally, e, log)  # the event's other findings still run
-        except Exception as e:  # noqa: BLE001 - whatever it was, SQS retries, then parks it
-            if is_unavailable(e) or needs_login(e) or isinstance(e, NoModelAnswered):
-                raise
-            tally.failed += 1
-            log(f"left on the queue: {type(e).__name__}: {e}")
-            continue
-        if tally.refused > refused_before:
-            tally.failed += 1
-            continue
-        if delete:
+        if handle_body(message["Body"], handle, tally, log) and delete:
             sqs.delete_message(QueueUrl=queue_url, ReceiptHandle=message["ReceiptHandle"])
 
 

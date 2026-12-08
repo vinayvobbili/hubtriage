@@ -15,7 +15,25 @@ variable "trail_retention_days" {
 }
 
 variable "bedrock_model_arns" {
-  description = "Bedrock model (and inference profile) ARNs the agent may invoke. Empty: none."
+  description = "Bedrock model (and inference profile) ARNs the agent may invoke. Empty: none. The triage function uses the first."
   type        = list(string)
   default     = []
+}
+
+variable "triage_function_enabled" {
+  description = "The triage function's trigger. false: findings wait on the queue for `hubtriage consume`."
+  type        = bool
+  default     = true
+}
+
+variable "function_package" {
+  description = "The zip `python scripts/build_lambda.py build` writes."
+  type        = string
+  default     = "../../build/lambda/hubtriage-triage.zip"
+}
+
+variable "function_log_retention_days" {
+  description = "How long the triage function's logs, one line per verdict, are kept."
+  type        = number
+  default     = 90
 }

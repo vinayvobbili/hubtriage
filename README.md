@@ -182,6 +182,40 @@ GuardDuty -> Security Hub (delegated admin, security account)
   Amazon Bedrock, the Claude API and the Antigravity CLI as other links in the same chain.
 - `terraform/`: the organization, built in stages. See [terraform/README.md](terraform/README.md).
 
+## Hosted: a Lambda function on the queue
+
+`hubtriage consume --write-back` needs a laptop that is awake. `terraform/10-security/function.tf` runs the
+same consumer as a Lambda function the queue triggers (`src/hubtriage/lambda_handler.py`):
+
+- **The same delete rule.** A message is deleted only once its findings are answered. The function reports
+  failed messages back (partial batch responses), and Lambda deletes only the others. A failure that isn't
+  about the message (no model answering, AWS unreachable, the agent's role refused) fails the whole
+  invocation, so its messages go back on the queue and the `hubtriage-function-errors` alarm emails. A
+  message that uses up its receives (a finding from the management account, which has no enrich role)
+  is parked in the dead-letter queue, as with `consume`.
+- **No more than the agent.** The function's role can consume the queue, write its own logs and assume
+  `hubtriage-agent`, nothing else. Every triage runs as `hubtriage-agent`, with its denies (never
+  `RESOLVED` or `SUPPRESSED`, never a product-owned field), so `check-iam` proves the function's limits too,
+  and `hubtriage-enrich` still trusts only the agent.
+- **Bedrock only.** The function refuses any other `HUBTRIAGE_LLM`. It holds no key or secret, and
+  `HUBTRIAGE_MAY_DISMISS` is unset, so a benign verdict still goes to a person.
+- **Bounded.** One message per invocation, at most two at once, a 300-second timeout with the queue's
+  visibility at six times that, logs kept 90 days. `triage_function_enabled = false` switches the trigger off,
+  and findings wait on the queue for `consume` again.
+- **What it keeps.** Each verdict is one JSON line in CloudWatch Logs: the finding, the admitted and refused
+  claims, the note as written, the ledger hash and the model's answer. The case directory a local run keeps
+  (the cassette of AWS answers, the hash-chained ledger, the prompt) is dropped with the function's disk, so a
+  hosted triage can't be replayed, scrubbed into a fixture or re-scored. Record cases from a laptop with
+  `pull --record-only` for that.
+
+```bash
+python scripts/build_lambda.py build     # build/lambda/hubtriage-triage.zip, the same bytes every time
+terraform -chdir=terraform/10-security plan -out=function.tfplan
+AWS_PROFILE=<security profile> hubtriage status   # function, trigger and its error alarm
+```
+
+`python scripts/build_lambda.py lock` re-resolves `lambda/requirements.in` into the hashed pins the build installs.
+
 ## Models
 
 ```bash
@@ -293,6 +327,7 @@ Claude scrubbed the same way.
 - [x] Terraform stages 00 (organization), 10 (security account) and 20 (workload) applied to a real organization
 - [ ] Record GuardDuty sample findings as cases
 - [x] SQS consumer (`hubtriage consume`), run against the real queue on GuardDuty samples
+- [ ] The consumer as a Lambda function on the queue (built and planned, not yet applied)
 - [x] Email alerts for findings that need a person and for parked messages
 - [ ] Accuracy against live models on recorded cases
 - [ ] OCSF reader for the newer Security Hub

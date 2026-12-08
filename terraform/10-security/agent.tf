@@ -1,7 +1,8 @@
 # The agent's role, and what it is not allowed to do.
 #
-# Assumed from your own Identity Center session in this account, so the agent
-# runs with short-lived credentials and no access key exists anywhere. It can
+# Assumed from your own Identity Center session in this account, or by the
+# triage function's role (function.tf), so the agent runs with short-lived
+# credentials and no access key exists anywhere. It can
 # read findings, take them off the queue, write its verdict back, and assume the
 # read-only enrichment role in any account in this organization. It cannot read
 # a single resource itself, and it cannot close a finding.
@@ -17,6 +18,15 @@ data "aws_iam_policy_document" "agent_trust" {
       test     = "ArnLike"
       variable = "aws:PrincipalArn"
       values   = ["arn:aws:iam::${local.security_account}:role/aws-reserved/sso.amazonaws.com/*AWSReservedSSO_*"]
+    }
+  }
+  # The hosted agent (function.tf), whose own role can do nothing else of note.
+  statement {
+    sid     = "TheFunction"
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = [aws_iam_role.function.arn]
     }
   }
 }
@@ -87,7 +97,7 @@ data "aws_iam_policy_document" "agent" {
       "sqs:GetQueueAttributes",
       "sqs:ReceiveMessage",
     ]
-    resources = [aws_sqs_queue.findings.arn]
+    resources = [local.findings_queue_arn]
   }
 
   statement {

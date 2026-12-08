@@ -16,6 +16,8 @@ QUEUE = "hubtriage-findings"
 DEAD_LETTERS = "hubtriage-findings-dlq"
 TOPIC = "hubtriage-alerts"
 ALARM = "hubtriage-dead-letters"
+FUNCTION = "hubtriage-triage"
+FUNCTION_ALARM = "hubtriage-function-errors"
 SAMPLE_TYPES = [
     "Recon:EC2/PortProbeUnprotectedPort",
     "UnauthorizedAccess:IAMUser/InstanceCredentialExfiltration.OutsideAWS",
@@ -52,6 +54,41 @@ def _topic_arn(sns: Any) -> str | None:
             if topic["TopicArn"].endswith(f":{TOPIC}"):
                 return topic["TopicArn"]
     return None
+
+
+def _alarm_state(cloudwatch: Any, name: str) -> str:
+    alarms = cloudwatch.describe_alarms(AlarmNames=[name])["MetricAlarms"]
+    return alarms[0]["StateValue"] if alarms else "missing"
+
+
+def function_lines(lam: Any, cloudwatch: Any) -> list[Line]:
+    """The hosted agent (terraform/10-security/function.tf). Not deployed is fine: `consume` does
+    the same from a laptop. A trigger switched off is shown, not failed: it is a choice."""
+    try:
+        config = lam.get_function_configuration(FunctionName=FUNCTION)
+    except Exception as e:  # noqa: BLE001 - only a missing function is an answer here
+        if getattr(e, "response", {}).get("Error", {}).get("Code") != "ResourceNotFoundException":
+            raise
+        return [Line("triage function", "not deployed; findings wait for `hubtriage consume`")]
+    update = config.get("LastUpdateStatus", "Successful")
+    lines = [Line(
+        "triage function",
+        f"{config['State']}, last update {update}",
+        config["State"] == "Active" and update == "Successful",
+    )]
+    mappings = lam.list_event_source_mappings(FunctionName=FUNCTION)["EventSourceMappings"]
+    trigger = ", ".join(
+        f"{m['State']}, at most {m.get('ScalingConfig', {}).get('MaximumConcurrency', '?')} at once"
+        for m in mappings
+    )
+    lines.append(Line(
+        "triage trigger",
+        trigger or "none",
+        bool(mappings) and all(m["State"] in ("Enabled", "Disabled") for m in mappings),
+    ))
+    state = _alarm_state(cloudwatch, FUNCTION_ALARM)
+    lines.append(Line("function error alarm", state, state == "OK"))
+    return lines
 
 
 def status(session: Any, region: str) -> list[Line]:
@@ -103,9 +140,9 @@ def status(session: Any, region: str) -> list[Line]:
         bool(subscriptions) and not pending,
     ))
 
-    alarms = client("cloudwatch").describe_alarms(AlarmNames=[ALARM])["MetricAlarms"]
-    state = alarms[0]["StateValue"] if alarms else "missing"
+    state = _alarm_state(client("cloudwatch"), ALARM)
     lines.append(Line("dead-letter alarm", state, state == "OK"))
+    lines += function_lines(client("lambda"), client("cloudwatch"))
 
     account = client("sts").get_caller_identity()["Account"]
     objects = client("s3").list_objects_v2(Bucket=f"hubtriage-trail-{account}", MaxKeys=1)

@@ -93,7 +93,7 @@ data "aws_iam_policy_document" "alerts" {
     condition {
       test     = "ArnEquals"
       variable = "aws:SourceArn"
-      values   = [aws_cloudwatch_metric_alarm.dead_letters.arn]
+      values   = [aws_cloudwatch_metric_alarm.dead_letters.arn, aws_cloudwatch_metric_alarm.function_errors.arn]
     }
   }
 }
