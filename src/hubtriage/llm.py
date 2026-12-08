@@ -41,9 +41,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -57,6 +59,9 @@ Judge = Callable[[str], str]
 MAX_TOKENS = 2048
 # The hosted models think before they answer, and that counts against the limit.
 THINKING_MAX_TOKENS = 16000
+# For the other Bedrock models, several of which reject 16000. Room for reasoning and the answer.
+BEDROCK_MAX_TOKENS = 8192
+BEDROCK_TIMEOUT = 300.0
 
 CLAUDE_MODEL = "claude-opus-5-5"
 AGY_MODEL = "claude-sonnet-5-5-medium"  # `agy models` lists the ids
@@ -176,25 +181,138 @@ def openai_compatible(base_url: str, model: str, *, timeout: float = 120.0, api_
     return judge
 
 
-def bedrock(model_id: str, *, region: str | None = None, session: Any = None) -> Judge:
-    def judge(prompt: str) -> str:
-        if session is None:
-            import boto3
+def _strict(schema: Any) -> Any:
+    """JSON_SCHEMA in the subset Bedrock structured output accepts: no length or count caps (the
+    token limit bounds a runaway answer instead), and every object closed."""
+    if isinstance(schema, list):
+        return [_strict(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    out = {k: _strict(v) for k, v in schema.items() if k not in ("maxLength", "maxItems", "minItems")}
+    if out.get("type") == "object":
+        out["additionalProperties"] = False
+    return out
 
-            client = boto3.client("bedrock-runtime", region_name=region)
-        else:
-            client = session.client("bedrock-runtime", region_name=region)
-        # No temperature: current Claude models refuse any sampling setting.
-        response = client.converse(
-            modelId=model_id,
-            messages=[{"role": "user", "content": [{"text": prompt}]}],
-            inferenceConfig={"maxTokens": THINKING_MAX_TOKENS},
-        )
-        if response.get("stopReason") in ("max_tokens", "refusal", "guardrail_intervened"):
-            raise NoAnswer(f"stopped with {response['stopReason']}")
+
+_REASONING = re.compile(r"<(think|thinking|reasoning)>.*?</\1>", re.S)
+
+
+def final_object(text: str) -> str:
+    """The answer object out of a reply that has reasoning or prose ahead of it.
+
+    Only when there is no doubt which it is: the reply ends with it (a closing fence aside) and no
+    other object in the reply has a "verdict". A finding's text is attacker-writable, so an object
+    the model merely quoted must never become its answer. Anything else comes back unchanged, fails
+    to parse and goes to a person.
+    """
+    rest = _REASONING.sub("", text).strip().removesuffix("```").rstrip()
+    decoder = json.JSONDecoder()
+    found, start = [], rest.find("{")
+    while start != -1:
+        try:
+            doc, end = decoder.raw_decode(rest, start)
+        except ValueError:
+            start = rest.find("{", start + 1)
+            continue
+        if "verdict" in doc:
+            found.append((start, end))
+        start = rest.find("{", end)
+    if len(found) == 1 and found[0][1] == len(rest):
+        return rest[found[0][0]:]
+    return text
+
+
+def _refused_setting(error: Exception) -> str:
+    """Which request setting a Bedrock ValidationException is about, if it is one that can change."""
+    detail = getattr(error, "response", {}).get("Error", {})
+    if detail.get("Code") != "ValidationException":
+        return ""
+    message = detail.get("Message", "").lower()
+    if any(w in message for w in ("outputconfig", "textformat", "structured output", "output format", "json_schema")):
+        return "schema"
+    if "temperature" in message:
+        return "temperature"
+    if any(w in message for w in ("maximum tokens", "max_tokens", "maxtokens", "max tokens")):
+        return "max_tokens"
+    return ""
+
+
+def _bedrock_client(session: Any, region: str | None, timeout: float) -> Any:
+    if session is None:
+        import boto3
+
+        session = boto3
+    try:
+        from botocore.config import Config
+    except ImportError:  # only a test's stand-in session gets here without botocore
+        return session.client("bedrock-runtime", region_name=region)
+    # Adaptive retries back off when Bedrock throttles; a slow model gets `timeout` to answer.
+    config = Config(read_timeout=timeout, retries={"mode": "adaptive", "max_attempts": 6})
+    return session.client("bedrock-runtime", region_name=region, config=config)
+
+
+def bedrock(
+    model_id: str, *, region: str | None = None, session: Any = None, max_tokens: int = 0,
+    timeout: float = BEDROCK_TIMEOUT, log: Callable[[dict], None] | None = None,
+) -> Judge:
+    """Converse. Claude gets the request as it always has. Other models also get temperature 0 and
+    the answer schema, and their reply is read with `final_object`. A model that refuses one of
+    those settings is asked again without it. `max_tokens` 0 picks a limit for the model; `log`
+    is told each reply's tokens, time and stop reason."""
+    claude = "anthropic" in model_id
+    state = {
+        "max_tokens": max_tokens or (THINKING_MAX_TOKENS if claude else BEDROCK_MAX_TOKENS),
+        # No temperature for Claude: current models refuse any sampling setting.
+        "temperature": not claude,
+        "schema": not claude,
+    }
+    clients: list = []
+
+    def request(prompt: str) -> dict:
+        kw: dict = {
+            "modelId": model_id,
+            "messages": [{"role": "user", "content": [{"text": prompt}]}],
+            "inferenceConfig": {"maxTokens": state["max_tokens"]},
+        }
+        if state["temperature"]:
+            kw["inferenceConfig"]["temperature"] = 0
+        if state["schema"]:
+            wanted = {"name": "triage_answer", "schema": json.dumps(_strict(JSON_SCHEMA))}
+            kw["outputConfig"] = {"textFormat": {"type": "json_schema", "structure": {"jsonSchema": wanted}}}
+        return kw
+
+    def judge(prompt: str) -> str:
+        if not clients:
+            clients.append(_bedrock_client(session, region, timeout))
+        while True:
+            started = time.monotonic()
+            try:
+                response = clients[0].converse(**request(prompt))
+                break
+            except Exception as e:
+                if type(e).__name__ == "ReadTimeoutError":
+                    raise NoAnswer(f"no reply within {timeout:.0f}s") from e
+                setting = _refused_setting(e)
+                if setting == "max_tokens" and state["max_tokens"] > 1024:
+                    state["max_tokens"] //= 2
+                elif setting in ("schema", "temperature") and state[setting]:
+                    state[setting] = False
+                else:
+                    raise
+        stop = response.get("stopReason")
+        if log:
+            usage = response.get("usage", {})
+            log({
+                "model": model_id, "stop": stop, "seconds": round(time.monotonic() - started, 2),
+                "input_tokens": usage.get("inputTokens", 0), "output_tokens": usage.get("outputTokens", 0),
+                "max_tokens": state["max_tokens"], "schema": state["schema"],
+            })
+        if stop in ("max_tokens", "refusal", "guardrail_intervened", "content_filtered"):
+            raise NoAnswer(f"stopped with {stop}")
         # Reasoning comes back as its own block ahead of the text.
         blocks = response["output"]["message"]["content"]
-        return "".join(block["text"] for block in blocks if "text" in block)
+        text = "".join(block["text"] for block in blocks if "text" in block)
+        return text if claude else final_object(text)
 
     judge.__name__ = f"bedrock({model_id})"
     return judge
@@ -310,6 +428,8 @@ def from_env(env: dict | None = None, *, allow_public: bool = False) -> Judge:
     HUBTRIAGE_LOCAL_TIMEOUT seconds to wait for one answer (default 120); raise it for a server
                           that queues requests from other programs, where waiting counts too
     HUBTRIAGE_BEDROCK_MODEL Bedrock model or inference-profile id
+    HUBTRIAGE_BEDROCK_MAX_TOKENS answer limit (default 16000 for Claude, 8192 for other models)
+    HUBTRIAGE_BEDROCK_TIMEOUT seconds to wait for one reply (default 300)
     HUBTRIAGE_CLAUDE_MODEL  for the claude backend; made-up cases only, unless HUBTRIAGE_CLAUDE_LIVE
     HUBTRIAGE_CLAUDE_KEYCHAIN macOS Keychain item holding its API key
     HUBTRIAGE_CLAUDE_LIVE   1 lets the claude backend triage live findings, scrubbed (off by default)
@@ -346,7 +466,11 @@ def from_env(env: dict | None = None, *, allow_public: bool = False) -> Judge:
                 chain.append(openai_compatible(url, model, timeout=timeout))
         elif backend == "bedrock":
             if env.get("HUBTRIAGE_BEDROCK_MODEL"):
-                chain.append(bedrock(env["HUBTRIAGE_BEDROCK_MODEL"], region=env.get("AWS_REGION")))
+                chain.append(bedrock(
+                    env["HUBTRIAGE_BEDROCK_MODEL"], region=env.get("AWS_REGION"),
+                    max_tokens=int(env.get("HUBTRIAGE_BEDROCK_MAX_TOKENS") or 0),
+                    timeout=float(env.get("HUBTRIAGE_BEDROCK_TIMEOUT") or BEDROCK_TIMEOUT),
+                ))
         else:
             raise ValueError(f"unknown backend {backend!r}; known: local, bedrock, claude, agy")
         chain[before:] = [_trusted(j, backend in dismissers) for j in chain[before:]]

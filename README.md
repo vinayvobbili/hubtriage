@@ -200,6 +200,15 @@ on-demand text model a tiny fixed prompt (a few billed tokens apiece) and prints
 AWS_PROFILE=<profile> hubtriage models --region us-east-1 --match nova    # --match is optional, repeatable
 ```
 
+Models other than Claude are asked at temperature 0 with the answer schema (Converse structured output) and an
+8192-token limit; one that refuses a setting is asked again without it. `HUBTRIAGE_BEDROCK_MAX_TOKENS` and
+`HUBTRIAGE_BEDROCK_TIMEOUT` (seconds, default 300) change the limits. To compare models on the labeled sets, with
+false benigns, tokens and cost per set (it reads the AWS price list and stops at `--budget` dollars, default 2):
+
+```bash
+AWS_PROFILE=<profile> python scripts/bedrock_score.py --model deepseek.v3.2 --model zai.glm-5
+```
+
 The made-up cases in `fixtures/` can also go to public APIs, which is the quickest way to an
 accuracy number:
 

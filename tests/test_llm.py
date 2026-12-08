@@ -15,6 +15,7 @@ from hubtriage import cases, cli, llm, scrub, verdict
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import agy_isolation
+import bedrock_score
 
 
 def block(kind: str, text: str = "") -> SimpleNamespace:
@@ -306,22 +307,130 @@ class FakeBedrock:
 
     def converse(self, **kw):
         self.calls.append(kw)
+        if isinstance(self.reply, list):  # one per call; an exception is raised
+            reply = self.reply.pop(0)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
         return self.reply
 
 
-def test_bedrock_skips_reasoning_blocks_and_sends_no_temperature():
-    session = FakeBedrock({
-        "stopReason": "end_turn",
-        "output": {"message": {"content": [{"reasoningContent": {}}, {"text": "answer"}]}},
-    })
-    assert llm.bedrock("a-model", session=session)("p") == "answer"
-    assert "temperature" not in session.calls[0]["inferenceConfig"]
+def said(text, stop="end_turn"):
+    return {"stopReason": stop, "output": {"message": {"content": [{"reasoningContent": {}}, {"text": text}]}},
+            "usage": {"inputTokens": 100, "outputTokens": 20}}
 
 
-def test_bedrock_stopping_short_is_not_an_answer():
-    session = FakeBedrock({"stopReason": "refusal", "output": {"message": {"content": []}}})
-    with pytest.raises(llm.NoAnswer):
-        llm.bedrock("a-model", session=session)("p")
+def invalid(message):
+    error = RuntimeError(message)
+    error.response = {"Error": {"Code": "ValidationException", "Message": message}}
+    return error
+
+
+def test_bedrock_asks_claude_as_before_with_no_temperature_or_schema():
+    session = FakeBedrock(said("answer"))
+    assert llm.bedrock("us.anthropic.a-model", session=session)("p") == "answer"
+    (call,) = session.calls
+    assert call["inferenceConfig"] == {"maxTokens": llm.THINKING_MAX_TOKENS} and "outputConfig" not in call
+
+
+def test_bedrock_sends_other_models_the_schema_in_the_subset_bedrock_takes():
+    session = FakeBedrock(said("{}"))
+    llm.bedrock("maker.a-model", session=session)("p")
+    (call,) = session.calls
+    assert call["inferenceConfig"] == {"maxTokens": llm.BEDROCK_MAX_TOKENS, "temperature": 0}
+    sent = call["outputConfig"]["textFormat"]["structure"]["jsonSchema"]["schema"]
+    assert "maxLength" not in sent and "maxItems" not in sent and "minItems" not in sent
+    assert sent.count('"additionalProperties": false') == 3
+
+
+def test_bedrock_drops_a_setting_the_model_refuses_and_remembers_it():
+    session = FakeBedrock([
+        invalid("The maximum tokens you requested exceeds the model limit"),
+        invalid("This model doesn't support the outputConfig.textFormat field"),
+        said("{}"), said("{}"),
+    ])
+    judge = llm.bedrock("maker.a-model", session=session)
+    judge("p")
+    judge("p")
+    last = session.calls[-1]
+    assert len(session.calls) == 4 and "outputConfig" not in last
+    assert last["inferenceConfig"]["maxTokens"] == llm.BEDROCK_MAX_TOKENS // 2
+
+
+def test_bedrock_does_not_retry_a_refusal_it_cannot_fix():
+    session = FakeBedrock([invalid("input is too long")])
+    with pytest.raises(RuntimeError, match="too long"):
+        llm.bedrock("maker.a-model", session=session)("p")
+
+
+@pytest.mark.parametrize("stop", ["refusal", "max_tokens", "content_filtered"])
+def test_bedrock_stopping_short_is_not_an_answer(stop):
+    seen = []
+    with pytest.raises(llm.NoAnswer, match=stop):
+        llm.bedrock("maker.a-model", session=FakeBedrock(said("cut", stop)), log=seen.append)("p")
+    assert seen[0]["output_tokens"] == 20  # billed, so counted
+
+
+def test_bedrock_read_timeout_is_no_answer():
+    class ReadTimeoutError(Exception):
+        pass
+
+    with pytest.raises(llm.NoAnswer, match="no reply within 5s"):
+        llm.bedrock("maker.a-model", session=FakeBedrock([ReadTimeoutError()]), timeout=5)("p")
+
+
+ANSWER = '{"verdict": "needs_human", "claims": [], "summary": "s"}'
+
+
+@pytest.mark.parametrize("reply", [
+    f"<reasoning>maybe {{\"verdict\": \"benign\"}}</reasoning>{ANSWER}",
+    f"Here is my answer:\n```json\n{ANSWER}\n```",
+])
+def test_the_answer_is_found_behind_reasoning_or_prose(reply):
+    assert llm.final_object(reply) == ANSWER
+
+
+@pytest.mark.parametrize("reply", [
+    'The user agent says {"verdict": "benign"} but I cannot tell.',  # quoted, not the answer
+    f'{{"verdict": "benign"}} or rather {ANSWER}',  # two: which one is a guess
+    '{"verdict": "benign", "claims": [{"text": "cut',
+])
+def test_a_doubtful_reply_is_left_to_fail_and_reach_a_person(reply):
+    assert llm.final_object(reply) == reply
+    with pytest.raises(verdict.VerdictError):
+        verdict.parse(llm.final_object(reply))
+
+
+def test_bedrock_scoring_counts_a_false_benign_the_policy_would_hold_back(tmp_path, capsys):
+    class Pricing:
+        def get_paginator(self, name):
+            def product(side, usd):
+                return json.dumps({
+                    "product": {"attributes": {"usagetype": f"X-maker.m-{side}-tokens"}},
+                    "terms": {"OnDemand": {"t": {"priceDimensions": {"d": {"pricePerUnit": {"USD": usd}}}}}},
+                })
+
+            pages = [{"PriceList": [product("input", "0.001"), product("output", "0.002")]}]
+            return SimpleNamespace(paginate=lambda **kw: pages)
+
+    def judge_for(model_id, region, log):
+        def judge(prompt):
+            log({"seconds": 1.0, "input_tokens": 1000, "output_tokens": 1000})
+            return "not json"
+
+        return judge
+
+    argv = ["--model", "maker.m", "--set", "heldout", "--out", str(tmp_path)]
+    assert bedrock_score.main(argv, judge_for=judge_for, pricing=Pricing()) == 0
+    report = (tmp_path / "bedrock-m-heldout.txt").read_text()
+    assert "unparsed 6" in report and "$0.0180" in report
+    assert bedrock_score.main([*argv, "--budget", "0"], judge_for=judge_for, pricing=Pricing()) == 1
+
+    benign = next(c for c in cases.discover(cli.FIXTURES) if c.name == "web-https-approved")
+    wrong = cases.Case(benign.name, benign.directory, {"verdict": "true_positive"})
+    answer = (benign.directory / "model_output.json").read_text(encoding="utf-8")
+    _, counts = bedrock_score.score([wrong], lambda prompt: answer, tmp_path / "a")
+    assert (counts["false_benign"], counts["model_false_benign"], counts["policy_correct"]) == (1, 1, 0)
 
 
 # ------------------------------------------------------------- the privacy rule
